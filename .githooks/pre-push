@@ -1,0 +1,37 @@
+#!/bin/sh
+set -eu
+
+# Never certify a different worktree for an outgoing branch.
+cd "$(git rev-parse --show-toplevel)"
+head=$(git rev-parse HEAD)
+check=false
+while read -r local_ref local_oid remote_ref remote_oid; do
+  case "$remote_ref" in refs/heads/*) ;; *) continue ;; esac
+  [ "$local_ref" != "(delete)" ] || continue
+  if [ "$local_oid" != "$head" ]; then
+    echo 'pre-push: check out the outgoing commit before auditing it.' >&2
+    exit 1
+  fi
+  check=true
+done
+if [ "$check" = true ]; then
+  if ! git diff --quiet HEAD -- || ! git diff --cached --quiet HEAD --; then
+    echo 'pre-push: audit requires tracked files and index to match HEAD.' >&2
+    exit 1
+  fi
+  pnpm security
+
+  # Docker access is opt-in per checkout. A warning never qualifies an image.
+  mode=$(git config --local --default off --get fleetiq.imagePrePush)
+  case "$mode" in
+    off) ;;
+    required) exec pnpm image:qualify --preflight ;;
+    warn)
+      if ! pnpm image:qualify --preflight; then
+        echo 'pre-push: image preflight failed. CI image qualification remains required.' >&2
+      fi ;;
+    *)
+      echo 'pre-push: fleetiq.imagePrePush must be off, warn or required.' >&2
+      exit 1 ;;
+  esac
+fi

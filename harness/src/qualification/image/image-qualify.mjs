@@ -14,6 +14,12 @@ import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
 
+import {
+  localeEvidence,
+  verifyLocaleIsolation,
+  withoutReviewedFinding,
+} from "./locale-vex.mjs";
+
 export const trivyVersion = "0.76.2";
 const repository = "https://github.com/stanimirivanov/fleetiq-simulator";
 const limit = 256 * 1024 * 1024;
@@ -111,6 +117,40 @@ export function validateImage(value, revision, fingerprint) {
   return /** @type {string} */ (v.Id);
 }
 
+/** Only this error type may carry multiple lines through the CLI redaction boundary. */
+class ScanFailure extends Error {}
+
+/** @typedef {{Severity?:string,VulnerabilityID?:unknown,PkgName?:unknown,InstalledVersion?:unknown,FixedVersion?:unknown}} Finding */
+
+/** Withhold opaque identifiers even when they resemble package metadata.
+ * @param {unknown} value
+ * @param {RegExp} pattern
+ */
+const field = (value, pattern) =>
+  typeof value === "string" && pattern.test(value) && !/[0-9]{15}/u.test(value)
+    ? value
+    : "[withheld]";
+
+/** Support Debian epochs and revision suffixes within a single log token. @param {unknown} value */
+const version = (value) => field(value, /^[0-9][A-Za-z0-9.+:~_-]{0,63}$/u);
+
+/**
+ * Treat scanner metadata as untrusted. Never include paths, descriptions, matches
+ * or arbitrary strings in logs, including workflow commands and control bytes.
+ * @param {Finding} finding
+ */
+function describeFinding(finding) {
+  const advisory = field(
+    finding.VulnerabilityID,
+    /^(?:CVE-[0-9]{4}-[0-9]{4,12}|GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})$/u,
+  );
+  const name = field(finding.PkgName, /^[a-z0-9][a-z0-9.+_-]{0,63}$/u);
+  const fix = finding.FixedVersion
+    ? version(finding.FixedVersion)
+    : "unavailable";
+  return `${finding.Severity} ${advisory} ${name} ${version(finding.InstalledVersion)} fix=${fix}`;
+}
+
 /**
  * Requires an attributable Trivy report and rejects secrets at every severity.
  * Vulnerability policy matches the repository's HIGH/CRITICAL dependency gate.
@@ -119,7 +159,7 @@ export function validateImage(value, revision, fingerprint) {
  */
 export function validateScan(value, id) {
   const v =
-    /** @type {{SchemaVersion?:number,ArtifactType?:string,Metadata?:{ImageID?:string},Results?:{Vulnerabilities?:{Severity?:string}[],Secrets?:unknown[]}[]}} */ (
+    /** @type {{SchemaVersion?:number,ArtifactType?:string,Metadata?:{ImageID?:string},Results?:{Vulnerabilities?:Finding[],Secrets?:unknown[]}[]}} */ (
       value
     );
   if (
@@ -130,23 +170,93 @@ export function validateScan(value, id) {
     v.Results.length === 0
   )
     throw new Error("image-scan-invalid");
+  let secrets = 0;
+  let blockers = 0;
+  const examples = [];
   for (const result of v.Results) {
     if (!result || typeof result !== "object" || Array.isArray(result))
       throw new Error("image-scan-invalid");
-    if (
-      result.Secrets !== undefined &&
-      (!Array.isArray(result.Secrets) || result.Secrets.length > 0)
-    )
-      throw new Error("image-scan-secret");
-    if (
-      result.Vulnerabilities !== undefined &&
-      (!Array.isArray(result.Vulnerabilities) ||
-        result.Vulnerabilities.some(
-          (finding) =>
-            !["UNKNOWN", "LOW", "MEDIUM"].includes(finding.Severity ?? ""),
-        ))
-    )
-      throw new Error("image-scan-vulnerability");
+    if (result.Secrets !== undefined) {
+      if (!Array.isArray(result.Secrets)) throw new Error("image-scan-invalid");
+      secrets += result.Secrets.length;
+    }
+    if (result.Vulnerabilities === undefined) continue;
+    if (!Array.isArray(result.Vulnerabilities))
+      throw new Error("image-scan-invalid");
+    for (const finding of result.Vulnerabilities) {
+      if (!finding || typeof finding.Severity !== "string")
+        throw new Error("image-scan-invalid");
+      if (["UNKNOWN", "LOW", "MEDIUM"].includes(finding.Severity)) continue;
+      if (finding.Severity !== "HIGH" && finding.Severity !== "CRITICAL")
+        throw new Error("image-scan-invalid");
+      blockers++;
+      if (examples.length < 5) examples.push(describeFinding(finding));
+    }
+  }
+  if (blockers || secrets)
+    throw new ScanFailure(
+      [
+        secrets ? "image-scan-secret" : "image-scan-vulnerability",
+        `Blocking vulnerabilities=${blockers}, secret findings=${secrets}`,
+        ...examples,
+      ].join("\n"),
+    );
+}
+
+/**
+ * A normal scan never needs an exception. Only reconsider a validated failure
+ * after all remaining findings independently pass the unchanged strict gate.
+ * @param {unknown} report
+ * @param {string} id
+ * @param {()=>void} verify
+ * @param {number} now
+ */
+export function qualifyScan(report, id, verify, now) {
+  try {
+    validateScan(report, id);
+  } catch (error) {
+    if (!(error instanceof ScanFailure)) throw error;
+    const remaining = withoutReviewedFinding(report);
+    if (!remaining) throw error;
+    try {
+      validateScan(remaining, id);
+    } catch {
+      throw error;
+    }
+    const evidence = localeEvidence(id, now);
+    verify();
+    return evidence;
+  }
+}
+
+/**
+ * Export a disposable stopped container by immutable ID. Read only the
+ * inventory and two pinned files, never unpacking paths onto the host.
+ * @param {string} id
+ * @param {string} directory
+ * @param {Parameters<typeof verifyLocaleIsolation>[0]} metadata
+ */
+function inspectLocales(id, directory, metadata) {
+  const archive = join(directory, "runtime.tar");
+  const container = run("docker", ["create", "--network", "none", id])
+    .toString()
+    .trim();
+  if (!/^[a-f0-9]{64}$/.test(container))
+    throw new Error("image-vex-runtime-invalid");
+  try {
+    run("docker", ["export", "--output", archive, container]);
+    const listing = run("tar", [
+      "-itf",
+      archive,
+      "--quoting-style=escape",
+    ]).toString();
+    verifyLocaleIsolation(metadata, listing, (path) =>
+      createHash("sha256")
+        .update(run("tar", ["-ixOf", archive, path]))
+        .digest("hex"),
+    );
+  } finally {
+    run("docker", ["rm", container]);
   }
 }
 
@@ -297,13 +407,15 @@ function scanLayers(id, directory) {
 /**
  * Qualifies one frozen candidate; no registry publication or promotion is performed.
  * Receipts identify both Git ancestry and actual source bytes for dirty worktrees.
+ * @param {boolean} [preflight] Run every check without replacing the local qualification receipt.
  */
-export function qualify() {
+export function qualify(preflight = false) {
   const root = process.cwd();
   const directory = mkdtempSync(join(tmpdir(), "fleetiq-image-"));
   const tag = `fleetiq-simulator:${directory.split("/").at(-1)?.toLowerCase()}`;
   const canary = `${tag}-canary`;
-  rmSync(join(root, ".verification/image.json"), { force: true });
+  if (!preflight)
+    rmSync(join(root, ".verification/image.json"), { force: true });
   try {
     if (
       JSON.parse(run("trivy", ["--version", "--format", "json"]).toString())
@@ -367,14 +479,23 @@ export function qualify() {
     const scan = run(
       "trivy",
       [
-        ..."image --scanners vuln,secret --image-config-scanners secret --format json --quiet".split(
+        ..."image --scanners vuln,secret --image-config-scanners secret --list-all-pkgs --format json --quiet".split(
           " ",
         ),
         id,
       ],
       { cwd: directory, timeout: 600000 },
     );
-    validateScan(JSON.parse(scan.toString()), id);
+    const vex = qualifyScan(
+      JSON.parse(scan.toString()),
+      id,
+      () => inspectLocales(id, directory, metadata),
+      Date.now(),
+    );
+    if (vex)
+      console.log(
+        `image-vex: CVE-2026-146838 libc6 2.41-12+deb13u6 not_affected expires=${vex.expires}`,
+      );
     scanLayers(id, directory);
     const canaryContext = join(directory, "canary");
     mkdirSync(canaryContext);
@@ -394,6 +515,10 @@ export function qualify() {
     if (!rejected) throw new Error("image-canary-not-detected");
     if (sourceSnapshot(root).fingerprint !== snapshot.fingerprint)
       throw new Error("image-source-changed");
+    if (preflight) {
+      console.log("image-preflight-passed");
+      return;
+    }
     const receipt = {
       schemaVersion: 1,
       status: "qualified",
@@ -406,7 +531,9 @@ export function qualify() {
       },
       image: { id, platform: "linux/amd64" },
       scanners: { trivy: trivyVersion, gitleaks: "8.30.1" },
+      ...(vex ? { vex } : {}),
       checks: [
+        ...(vex ? ["verified-locale-isolation"] : []),
         "restricted-runtime",
         "bounded-loopback-ack",
         "vulnerability-and-secret-scan",
@@ -437,6 +564,11 @@ export function qualify() {
       stdio: "ignore",
       timeout: 30000,
     });
+    if (preflight)
+      spawnSync("docker", ["image", "rm", tag], {
+        stdio: "ignore",
+        timeout: 30000,
+      });
     rmSync(directory, { recursive: true, force: true });
   }
 }
@@ -446,11 +578,12 @@ if (
   import.meta.url === pathToFileURL(resolve(process.argv[1])).href
 ) {
   try {
-    qualify();
+    qualify(process.argv[2] === "--preflight");
   } catch (error) {
     console.error(
-      error instanceof Error &&
-        /^image-[a-z-]+(?:: [a-z]+)?$/.test(error.message)
+      error instanceof ScanFailure ||
+        (error instanceof Error &&
+          /^image-[a-z-]+(?:: [a-z]+)?$/.test(error.message))
         ? error.message
         : "image-qualification-failed",
     );

@@ -25,30 +25,17 @@ FD/elapsed cleanup). It is part of canonical `pnpm check`; retain its negative
 controls and do not replace observations with device-count estimates.
 
 
-## Approved harness exception — issue #96
+## Live dependency audits
 
-Owner: @stanimirivanov. Approval: explicit maintainer approval of
-[issue #96](https://github.com/stanimirivanov/fleetiq-simulator/issues/96).
-Hard expiry: **2026-11-25T00:00:00Z**, with no automatic extension. Remove sooner
-when a patched upstream release is identified; #96 tracks retirement.
+The [issue #96](https://github.com/stanimirivanov/fleetiq-simulator/issues/96)
+picomatch exception expired on 2026-11-25. The archived record is disabled.
+Only synthetic tests supply approval to exercise the exact historical controls.
+The live harness accepts zero high or critical findings, even if the clock
+regresses. Both package audits include the pinned package manager.
 
-`pnpm --dir harness run audit:approved` permits only GHSA-fc5q-39xc-vjpf at high
-severity in picomatch 4.0.7, with exactly the five reviewed private development
-paths and frozen lock/manifest dependency inputs. This accepts a bounded tooling
-availability risk; it does not claim the vulnerability is fixed or unreachable.
-The approval record is [audit-exception.json](../config/audit-exception.json).
-Unknown data, audit errors, changed scope, a published patch in the advisory,
-critical escalation, any unrelated high/critical finding, and expiry fail closed.
-Product audits, secrets, and image scanning have no exception.
-
-Canonical `security:harness` and the private package's `check` invoke the same
-`audit:approved` policy through the exact command transitions reviewed in PR #99.
-Publication and scheduled scans inherit it through unchanged canonical entry
-points. No global ignore list, skipped audit, severity reduction or new dependency
-is introduced. The native product audit remains unchanged.
-
-Each policy invocation keeps unfiltered native JSON and exit status in a new
-0700 temporary directory named `fleetiq-harness-audit-*`, with 0600 files. These
-private reports are not uploaded or echoed. A successful exception prints its
-advisory, owner and expiry visibly. `pnpm --dir harness audit --audit-level high`
-remains the raw failing witness while the advisory is present.
+Keep the exact manifest and lock fingerprints in `harness/src/security/audit.mjs`
+in sync after reviewing dependency changes. Verify both frozen installs and run
+`pnpm security`. For a private diagnosis run `pnpm --dir harness audit --audit-level high`.
+The canonical gate also rejects malformed or unavailable reports, changed inputs
+and repository-local audit configuration. It retains raw native reports in
+private temporary directories. Never publish them.

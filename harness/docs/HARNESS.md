@@ -45,6 +45,7 @@ harness/
   docs/                    canonical standards and failure learning
 .github/workflows/         provider installation and invocation wiring
 .githooks/pre-commit       thin adapter to harness hook policy
+.githooks/pre-push         live security checks on outgoing branches
 ```
 
 | Owner | State or effects owned | Allowed production dependencies |
@@ -52,7 +53,7 @@ harness/
 | CLI | Arguments, files, configuration, redacted output, exit status | Session, wire, scenarios, storage, Ajv, Node fs/path/url/crypto. Runtime transport loads are confined to the network command |
 | Storage | Private checkpoint IO, atomic replacement and exclusive writer lock | Storage, session, Node fs/crypto/sqlite |
 | Session state | Validated settings, monotonic run budget, error categories | Session/wire modules and Ajv checkpoint validation; filesystem effects stay in storage |
-| Transport adapters | TCP/UDP socket lifetime, correlation, ACK, retries and frozen bytes | Session, wire, pure `scenarios/faults.ts` / `scenarios/fleet.ts`, telemetry, Node net/dgram/dns/timers, Effect |
+| Transport adapters | TCP/UDP socket lifetime, correlation, ACK, retries and frozen bytes | Session, wire, pure `scenarios/faults.ts` / `scenarios/fleet.ts`, telemetry, Node net/dgram/dns/timers, Effect and Node TLS only in `transport/mqtt.ts` |
 | Scenarios | Virtual route position, last sampled fix, model IO and deterministic fault plans | Scenarios, wire and Ajv; no ambient effects |
 | Telemetry | Fixed aggregate counters, histogram buckets and detached resource samples | No imports or ambient effects; IO supplies measured values |
 | Wire | Validated record, AVL payload, TCP envelope and immutable frame metadata | Wire and Ajv |
@@ -95,14 +96,26 @@ thresholds. A failing group stops verification. The live advisory
 database changes over time, so record the run outcome rather than treating it
 as a permanent clearance. The install commands and scanner checksum are in CI.
 
-To enable the optional hook, first inspect `git config --get core.hooksPath` and
+To enable the optional hooks, first inspect `git config --get core.hooksPath` and
 preserve any hooks already in use. Then run
-`git config --local core.hooksPath .githooks` if appropriate. The hook checks
+`git config --local core.hooksPath .githooks` if appropriate. The pre-commit hook checks
 staged changes by requiring tracked and unignored worktree contents to match
 the index before it runs `pnpm floor` followed by `pnpm check:fast`. Fetch
 `origin/main` before committing so the floor gate has its immutable local
 baseline. Stage the intended files or isolate unrelated edits in another checkout. CI is the authority because local hooks
 can be bypassed and ignored build/dependency inputs are local.
+
+Before a branch push, the pre-push hook checks that the outgoing tip is HEAD
+and the index and tracked files match it. It runs `pnpm security` once for
+that tip, including the live product and harness audits and pinned Gitleaks.
+A finding or scanner failure stops the push. Check out other tips individually.
+Tag-only updates and deletions do not run the branch check. Image checks require explicit local Docker access.
+Set `git config --local fleetiq.imagePrePush warn` to run the full image gate
+before each branch push and report failures, or use `required` to block on
+failure. The default `off` runs only the mandatory source security checks.
+All modes leave CI and publication checks unchanged. The hook uses
+`pnpm image:qualify --preflight`, which leaves any previous qualification
+receipt untouched and removes the temporary candidate tag after the run.
 
 Progressive hardening:
 

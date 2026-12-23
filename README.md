@@ -5,6 +5,8 @@ For repository boundaries, agent instructions and verification commands, see
 
 The simulator validates a versioned Codec 8 or Codec 8 Extended record offline or sends it to an
 authorized local TCP listener using a private device identity file.
+The [provisional MQTT gateway](docs/mqtt.md) publishes synthetic counts to an
+explicitly permitted mutual-TLS test broker and retains unconfirmed events across restart.
 
 Linux is the supported runtime. Use the Node and pnpm pins in
 [package.json](package.json) and the scanner release defined in
@@ -147,6 +149,39 @@ Docker, native `tar`, Gitleaks 8.30.1 and Trivy 0.76.2 on PATH, plus network acc
 to the pinned base images and current vulnerability database. The PR image
 workflow installs checksum-pinned scanners and runs the same command; it does
 not publish an image. Keep `pnpm check` and `pnpm security` as the source gates.
+
+Run `pnpm image:qualify --preflight` before pushing to see the same diagnostics
+without replacing a local qualification receipt. With [Git hooks enabled](harness/docs/HARNESS.md),
+`git config --local fleetiq.imagePrePush warn` runs this check on branch pushes.
+Use `required` to block failed pushes. Docker checks default to `off` locally.
+CI always enforces the image gate. A rejected scan reports total blocking
+vulnerabilities and secret findings, with up to five sanitized advisory IDs,
+package names, installed versions and fixes. `fix=unavailable` means the
+scanner supplied no fixed version. Secret matches and paths stay private.
+
+#### Temporary simulator locale assessment
+
+[Debian CVE-2026-146838](https://security-tracker.debian.org/tracker/CVE-2026-146838)
+affects wide-character conversion in glibc locales using CP1255 or CP1258.
+The reviewed Linux AMD64 image contains both conversion modules and Node
+imports `setlocale`. Neither supplies the compiled locale data needed to
+select those encodings. A read-only probe on December 23, 2026 accepted
+`C` and rejected `yi_US`, `yi_US.CP1255`, `CP1255`, `CP1258` and `vi_VN.CP1258`.
+
+Only one HIGH Debian finding for unfixed `libc6 2.41-12+deb13u6` can use this
+assessment. Qualification matches the Trivy package inventory and checks all
+remaining findings again. It exports a stopped container by image ID, checks
+the first 14 Distroless layer identities, environment, Node and libc hashes,
+and uses GNU tar to reject locale archives, individual locale data, preload
+files and native Node add-ons. The original scan stays intact. The receipt
+records the image-specific OpenVEX statement in `vex.document`. Publication
+rechecks that statement and its expiry before authentication.
+
+The assessment excludes external locale mounts, loader/environment overrides
+and added native code. It expires **2027-01-22 00:00 UTC**. A reported fix
+also blocks its use immediately. Update the pinned base, rerun qualification
+and retire the exception when a fixed image is available. If verification
+fails, review the changed runtime before updating any expected hashes.
 
 The gate runs validate, encode and bounded loopback TCP login/frame/ACK through
 the compiled CLI with a read-only root, UID/GID 65532, no capabilities,

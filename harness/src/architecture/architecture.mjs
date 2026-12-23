@@ -76,8 +76,10 @@ function owner(file) {
  *
  * @param {keyof typeof layers} layer
  * @param {string} name
+ * @param {string} file
  */
-function allowedExternal(layer, name) {
+function allowedExternal(layer, name, file) {
+  if (name === "node:tls") return file === "transport/mqtt.ts";
   if (layer === "storage")
     return ["node:fs", "node:crypto", "node:sqlite"].includes(name);
   if (layer === "session") return name === "ajv/dist/2020.js";
@@ -198,7 +200,7 @@ export function checkArchitecture(files) {
       }
       const name = specifier.text;
       if (!name.startsWith("./") && !name.startsWith("../")) {
-        if (!allowedExternal(layer, name))
+        if (!allowedExternal(layer, name, file))
           report(node, "external-import", name);
         return;
       }

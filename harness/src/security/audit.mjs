@@ -16,9 +16,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const advisoryId = "GHSA-fc5q-39xc-vjpf";
 const expiry = "2026-11-25T00:00:00Z";
 const lockHash =
-  "5844c38ad0879d637de831d1e8ac90edd495ee935925eaf93fb36f73323ddb9a";
+  "68e7ac047796c9612427b42d0514c2b7bb61b2e150eb13d3c0cc2e0660dd9053";
 const manifestHash =
-  "0d60798ae80c194b56ef507a4881294b04dd42097b858d7f2c0d74d27382ea7b";
+  "908033d60da0415387a338f46928c72117c487158b43a2a3c062527f67a37ec5";
 const approvedPaths = [
   ".>@stylistic/eslint-plugin>picomatch",
   ".>@typescript-eslint/parser>@typescript-eslint/typescript-estree>tinyglobby>picomatch",
@@ -220,7 +220,10 @@ export function auditHarness(root) {
     {
       lock: readFileSync(join(root, "pnpm-lock.yaml"), "utf8"),
       manifest: readFileSync(join(root, "package.json"), "utf8"),
-      approval: readFileSync(join(root, "config/audit-exception.json"), "utf8"),
+
+      // The approved graph expired. The live scanner never supplies an exception,
+      // even if the system clock regresses into the old approval window.
+      approval: "{}",
     },
     Date.now(),
   );
@@ -237,7 +240,7 @@ if (
     );
   } catch {
     process.stderr.write(
-      "audit-policy-failed; Inspect the private native audit evidence, approved scope and expiry.\n",
+      "audit-policy-failed; Inspect the private native audit evidence, dependency pins and advisory counts.\n",
     );
     process.exitCode = 1;
   }

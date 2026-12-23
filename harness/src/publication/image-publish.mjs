@@ -9,10 +9,12 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import {
   sourceSnapshot,
   validateImage,
 } from "../qualification/image/image-qualify.mjs";
+import { localeEvidence } from "../qualification/image/locale-vex.mjs";
 
 const repository = "stanimirivanov/fleetiq-simulator";
 const imageRepository = `ghcr.io/${repository}`;
@@ -26,7 +28,7 @@ const requiredChecks = [
   "deleted-identity-canary",
 ];
 
-/** @typedef {{schemaVersion:number,status:string,source:{repository:string,revision:string,fingerprint:string,clean:boolean},image:{id:string,platform:string},checks:string[]}} Qualification */
+/** @typedef {{schemaVersion:number,status:string,source:{repository:string,revision:string,fingerprint:string,clean:boolean},image:{id:string,platform:string},vex?:unknown,checks:string[]}} Qualification */
 
 /**
  * Requires the dispatch revision to remain current main and belong to a merged PR.
@@ -71,6 +73,19 @@ export function validatePublicationReceipt(value, revision) {
     requiredChecks.some((check) => !receipt.checks.includes(check))
   )
     throw new Error("image-publication-qualification-invalid");
+  if (
+    receipt.checks.includes("verified-locale-isolation") ||
+    Object.hasOwn(receipt, "vex")
+  ) {
+    if (
+      !receipt.checks.includes("verified-locale-isolation") ||
+      !isDeepStrictEqual(
+        receipt.vex,
+        localeEvidence(receipt.image.id, Date.now()),
+      )
+    )
+      throw new Error("image-publication-qualification-invalid");
+  }
   return receipt;
 }
 
