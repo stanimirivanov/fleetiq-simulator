@@ -1,4 +1,5 @@
 import { connect, type TLSSocket } from "node:tls";
+import { Effect } from "effect";
 import type { MqttAttempt, MqttResult } from "../session/mqtt.ts";
 import { mqttClientId, mqttReceipt, mqttUplink } from "../wire/mqtt.ts";
 
@@ -22,12 +23,12 @@ const field = (s: string) =>
   Buffer.concat([Buffer.from([0, s.length]), Buffer.from(s)]);
 
 /**
- * OASIS MQTT §3.1, §3.8, §3.3. Each clean exchange owns IDs 1 and 2.
+ * OASIS MQTT §3.1, §3.8, §3.3. Subscribe with ID 1 and publish with the durable attempt’s fresh ID.
  * Expiry defaults to zero. Keepalive exceeds the entire ten-second attempt.
  * MQTT 5 advertises one inbound exchange and a 1 KiB total packet limit.
  * Retain As Published preserves the flag for rejection at the gateway.
  */
-function requests(v5: boolean, payload: Buffer) {
+function requests(v5: boolean, payload: Buffer, packetId: number) {
   const properties = Buffer.from(v5 ? [8, 0x21, 0, 1, 0x27, 0, 0, 4, 0] : []);
   const empty = Buffer.from(v5 ? [0] : []);
   return {
@@ -48,7 +49,7 @@ function requests(v5: boolean, payload: Buffer) {
     publish: packet(
       0x32,
       field(mqttUplink),
-      Buffer.from([0, 2]),
+      Buffer.from([0, packetId]),
       empty,
       payload,
     ),
@@ -88,12 +89,54 @@ function negotiated(body: Buffer, v5: boolean, required: number) {
   return true;
 }
 
+/** Only canonical one- or two-octet integers fit the 1 KiB inbound limit. */
+function boundedLength(bytes: Buffer, offset: number) {
+  const first = bytes.readUInt8(offset);
+  if (first < 128) return { size: first, start: offset + 1 };
+  const second = bytes[offset + 1];
+  if (!second || second >= 128) return undefined;
+  return { size: (first & 127) + second * 128, start: offset + 2 };
+}
+
+/** Validate and discard MQTT 5 §3.4.2 diagnostic strings without exposing private text. */
+function ackProperties(body: Buffer) {
+  if (body.length === 3) return true;
+  const length = boundedLength(body, 3);
+  if (!length || length.start + length.size !== body.length) return false;
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let index = length.start;
+  let reason = false;
+  while (index < body.length) {
+    const id = body.readUInt8(index++);
+    if (id === 0x1f && !reason) reason = true;
+    else if (id !== 0x26) return false;
+    for (let count = id === 0x26 ? 2 : 1; count > 0; count--) {
+      if (index + 2 > body.length) return false;
+      const size = body.readUInt16BE(index);
+      index += 2;
+      if (index + size > body.length) return false;
+      const value = body.subarray(index, index + size);
+      if (value.includes(0)) return false;
+      try {
+        decoder.decode(value);
+      } catch {
+        return false;
+      }
+      index += size;
+    }
+  }
+  return true;
+}
+
 /** MQTT 5 permits omission of success and a zero property length. */
-function brokerAck(body: Buffer, v5: boolean): MqttResult["puback"] {
-  if (body[0] !== 0 || body[1] !== 2) return "none";
+function brokerAck(
+  body: Buffer,
+  v5: boolean,
+  packetId: number,
+): MqttResult["puback"] {
+  if (body[0] !== 0 || body[1] !== packetId) return "none";
   if (body.length === 2) return "accepted";
-  if (!v5 || body.length > 4 || (body.length === 4 && body[3] !== 0))
-    return "none";
+  if (!v5 || !ackProperties(body)) return "none";
   if (body[2] === 0) return "accepted";
   if (body[2] === 0x10) return "unmatched";
   return [0x80, 0x83, 0x87, 0x90, 0x91, 0x97, 0x99].includes(body.readUInt8(2))
@@ -110,6 +153,9 @@ export async function exchangeMqtt(
   const result: MqttResult = { puback: "none", received: false };
   if (
     signal.aborted ||
+    !Number.isInteger(attempt.packetId) ||
+    attempt.packetId < 2 ||
+    attempt.packetId > 7 ||
     !(timeoutMs > 0 && timeoutMs <= 10000) ||
     payload.length > 54 ||
     payload.length < 23
@@ -117,32 +163,62 @@ export async function exchangeMqtt(
     return result;
   const { version, ca, cert, key, port } = target;
   const v5 = version === "5.0";
-  const send = requests(v5, payload);
-  let socket: TLSSocket;
-  try {
-    socket = connect({
-      host: "127.0.0.1",
-      servername: "localhost",
-      port,
-      ca,
-      cert,
-      key,
-      rejectUnauthorized: true,
-    });
-  } catch {
-    return result;
-  }
-  return new Promise((resolve) => {
+  const send = requests(v5, payload, attempt.packetId);
+  const program = Effect.gen(function* () {
+    const { socket } = yield* Effect.acquireRelease(
+      Effect.try(() => {
+        const socket = connect({
+          host: "127.0.0.1",
+          servername: "localhost",
+          port,
+          ca,
+          cert,
+          key,
+          rejectUnauthorized: true,
+        });
+        const closed = new Promise<void>((resolve) =>
+          socket.once("close", () => resolve()),
+        );
+        return { socket, closed };
+      }),
+      ({ socket, closed }) =>
+        Effect.promise(() => {
+          socket.destroy();
+          return closed;
+        }),
+    );
+    return yield* Effect.promise(() =>
+      converse(socket, attempt, send, v5, result),
+    );
+  }).pipe(
+    Effect.scoped,
+    Effect.catch(() => Effect.succeed(result)),
+  );
+  return Effect.runPromise(program);
+}
+
+/** Settle once, including when a receipt callback cancels its own attempt. */
+function converse(
+  socket: TLSSocket,
+  attempt: MqttAttempt,
+  send: ReturnType<typeof requests>,
+  v5: boolean,
+  result: MqttResult,
+) {
+  const { signal, timeoutMs } = attempt;
+  return new Promise<MqttResult>((resolve) => {
+    let finished = false;
     let step: "connect" | "subscribe" | "publish" = "connect";
     let pending = Buffer.alloc(0);
     const timer = setTimeout(finish, timeoutMs);
 
     /** Retire the epoch before resolving so late bytes cannot affect retries. */
     function finish() {
+      if (finished) return;
+      finished = true;
       clearTimeout(timer);
       signal.removeEventListener("abort", finish);
-      socket.destroy();
-      resolve(result);
+      resolve({ ...result });
     }
 
     /** Consume complete packets in order even when TLS records split or coalesce them. */
@@ -168,7 +244,7 @@ export async function exchangeMqtt(
         step = "publish";
         socket.write(send.publish);
       } else if (header === 0x40 && result.puback === "none") {
-        result.puback = brokerAck(body, v5);
+        result.puback = brokerAck(body, v5, attempt.packetId);
         if (result.puback !== "accepted") return finish();
       } else {
         const name = field(mqttReceipt);
@@ -182,6 +258,7 @@ export async function exchangeMqtt(
           !attempt.matchesReceipt(mqttReceipt, body.subarray(-50))
         )
           return finish();
+        if (finished) return;
         result.received = true;
         socket.end(packet(0x40, body.subarray(offset, offset + 2)), finish);
       }
@@ -189,23 +266,50 @@ export async function exchangeMqtt(
 
     signal.addEventListener("abort", finish, { once: true });
     socket.once("error", finish).once("close", finish);
-    socket.once("secureConnect", () => socket.write(send.connect));
-    socket.on("data", (bytes: Buffer) => {
-      pending = Buffer.concat([pending, bytes]);
-      while (!socket.destroyed && !result.received && pending.length >= 2) {
-        const length = pending.readUInt8(1);
+    if (signal.aborted) return finish();
 
-        // Every admitted packet fits the one-octet profile, below the 1 KiB ceiling.
-        if (length > 127) return finish();
-        if (pending.length < length + 2) return;
+    /** Contain synchronous TLS writes and caller exceptions inside the attempt. */
+    function guarded<T>(callback: (value: T) => void) {
+      return (value: T) => {
+        if (finished) return;
+        try {
+          callback(value);
+        } catch {
+          finish();
+        }
+      };
+    }
+    socket.once(
+      "secureConnect",
+      guarded(() => socket.write(send.connect)),
+    );
+    socket.on(
+      "data",
+      guarded((bytes: Buffer) => {
+        pending = Buffer.concat([pending, bytes]);
+        while (
+          !finished &&
+          !socket.destroyed &&
+          !result.received &&
+          pending.length >= 2
+        ) {
+          if (pending.readUInt8(1) >= 128) {
+            if (!v5 || step !== "publish" || pending[0] !== 0x40)
+              return finish();
+            if (pending.length < 3) return;
+          }
+          const length = boundedLength(pending, 1);
+          if (!length || length.start + length.size > 1024) return finish();
+          const end = length.start + length.size;
+          if (pending.length < end) return;
 
-        // Bytes already buffered with a handshake reply cannot acknowledge
-        // the next request, which has not yet been sent.
-        if (step !== "publish" && pending.length !== length + 2)
-          return finish();
-        accept(pending.readUInt8(0), pending.subarray(2, length + 2));
-        pending = pending.subarray(length + 2);
-      }
-    });
+          // Bytes already buffered with a handshake reply cannot acknowledge
+          // the next request, which has not yet been sent.
+          if (step !== "publish" && pending.length !== end) return finish();
+          accept(pending.readUInt8(0), pending.subarray(length.start, end));
+          pending = pending.subarray(end);
+        }
+      }),
+    );
   });
 }

@@ -92,6 +92,7 @@ export async function mqttBroker(
   onPublish?: (reply: string, payload: Buffer) => void,
 ) {
   const v5 = version === "5.0";
+  const packetIds: number[] = [];
   const publications: Buffer[] = [];
   const acknowledged = Promise.withResolvers<void>();
   const confirmed = new Map<string, Buffer>();
@@ -162,10 +163,14 @@ export async function mqttBroker(
               else socket.write(hex(v5 ? "900400010001" : "9003000101"));
               break;
             case 2: {
+              const id = packet.subarray(4 + up.length, 6 + up.length);
+              assert.ok(id.readUInt16BE() > 1);
+              packetIds.push(id.readUInt16BE());
               const prefix = Buffer.concat([
                 hex("001d"),
                 up,
-                hex(v5 ? "000200" : "0002"),
+                id,
+                hex(v5 ? "00" : ""),
               ]);
               assert.equal(packet[0], 0x32);
               assert.deepEqual(packet.subarray(2, 2 + prefix.length), prefix);
@@ -173,7 +178,7 @@ export async function mqttBroker(
               publications.push(payload);
               const reply = replies.shift();
               assert.ok(reply, "unexpected publication");
-              const ack = hex("40020002");
+              const ack = Buffer.concat([hex("4002"), id]);
               if (reply === "confirm") {
                 const key = payload.subarray(1, 17).toString("hex");
                 const first = confirmed.get(key) ?? payload;
@@ -183,6 +188,23 @@ export async function mqttBroker(
                 else socket.end(ack);
               } else if (reply === "hold") onPublish?.(reply, payload);
               else if (reply === "disconnect") socket.destroy();
+              else if (reply === "long-reason")
+                socket.end(
+                  Buffer.concat([
+                    hex("40850100028780011f007d"),
+                    Buffer.alloc(125, 97),
+                  ]),
+                );
+              else if (reply === "reason")
+                socket.end(hex("4008000287041f000178"));
+              else if (reply === "user-property")
+                socket.end(hex("400b0002100726000161000162"));
+              else if (reply === "truncated-reason")
+                socket.end(hex("4008000287041f000278"));
+              else if (reply === "duplicate-reason")
+                socket.end(hex("400a000287061f00001f0000"));
+              else if (reply === "invalid-utf8")
+                socket.end(hex("4008000287041f0001ff"));
               else if (reply === "unmatched") socket.end(hex("4003000210"));
               else if (reply === "rejected") socket.end(hex("400400028700"));
               else if (reply === "bad-ack") socket.end(hex("40020003"));
@@ -215,6 +237,7 @@ export async function mqttBroker(
   return {
     target: { version, port: address.port, ca: server.cert, ...client },
     publications,
+    packetIds,
     receiptAck: acknowledged.promise,
     close: async () => {
       for (const socket of sockets) socket.destroy();

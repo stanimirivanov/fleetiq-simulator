@@ -60,7 +60,8 @@ node dist/cli.js mqtt --config "$private/config.json" --allow-test-target 127.0.
 ## Interpret results and recover
 
 Each attempt starts clean, subscribes at QoS 1, then sends one non-retained
-26-byte frame at QoS 1. The ten-second exchange deadline includes TLS setup.
+26-byte frame at QoS 1. Each retry uses a fresh packet identifier derived
+from the durable attempt number and leaves DUP clear. The ten-second exchange deadline includes TLS setup.
 The first attempt waits 100 ms. Retries wait half to all of 1, 2, 4, 8 and
 16 seconds with jitter, including after a restart. Writes reserve the event
 and attempt before transmission. Only a live, non-retained QoS 1 receipt with
@@ -95,6 +96,7 @@ drops receipts, substitutes wrong topics, keys and digests, and exercises early
 receipts and denied acknowledgements. Its stateful responder accepts A,
 withholds a receipt for divergent B under the same key, then confirms exact A
 again. Only the test peer and fixtures inject conflicts. CLI tests kill the
-publisher before and after the broker writes PUBACK and verify exact replay
+publisher before PUBACK and after the gateway saves broker acceptance during
+retry backoff. Both protocol versions verify exact replay, fresh packet IDs
 and advancing attempt counts. The cancellation drill reserves a head without
 network traffic, then retries a broker-only acknowledgement to completion.

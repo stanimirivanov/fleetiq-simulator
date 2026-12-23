@@ -1,9 +1,15 @@
 import { Ajv2020 } from "ajv/dist/2020.js";
-import { mqttPayload, receiptMatcher } from "../wire/mqtt.ts";
+import {
+  isMqttCount,
+  isMqttFrame,
+  mqttPayload,
+  receiptMatcher,
+} from "../wire/mqtt.ts";
 import { type CheckpointStore, SpoolError } from "./spool.ts";
 
 /** One clean connection, including subscription and response, has a single deadline. */
 export type MqttAttempt = {
+  packetId: number;
   payload: Buffer;
   signal: AbortSignal;
   timeoutMs: number;
@@ -97,11 +103,9 @@ function open(options: Options): State {
   if (state.epoch !== epoch || state.binding !== binding)
     throw new SpoolError("spool-mismatch");
   if (state.pending !== null) {
-    const count = Buffer.from(state.pending, "hex").readInt32BE(22);
     if (
       BigInt(`0x${state.counter}`) < first ||
-      mqttPayload(epoch + state.counter, count).toString("hex") !==
-        state.pending
+      !isMqttFrame(epoch + state.counter, state.pending)
     )
       throw new SpoolError("spool-invalid");
   }
@@ -123,13 +127,7 @@ export async function runMqtt(options: Options) {
   }
   if (action === "publish") {
     if (state.pending !== null) throw new SpoolError("spool-exists");
-    if (
-      count === undefined ||
-      !Number.isInteger(count) ||
-      count < -2147483648 ||
-      count > 2147483647
-    )
-      throw new SpoolError("spool-invalid");
+    if (!isMqttCount(count)) throw new SpoolError("spool-invalid");
     const next = BigInt(`0x${state.counter}`) + 1n;
     if (next > 0xffffffffffffffffn) throw new SpoolError("spool-capacity");
     state.counter = next.toString(16).padStart(16, "0");
@@ -158,6 +156,7 @@ export async function runMqtt(options: Options) {
     const matches = receiptMatcher(payload, digest);
     let matched = false;
     const outcome = await exchange({
+      packetId: state.attempts + 1,
       payload,
       signal,
       timeoutMs: 10000,

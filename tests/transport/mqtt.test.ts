@@ -14,6 +14,7 @@ const receipt = Buffer.from(
   "hex",
 );
 const attempt = {
+  packetId: 2,
   payload,
   signal: new AbortController().signal,
   timeoutMs: 2000,
@@ -121,9 +122,26 @@ test("MQTT 5.0 distinguishes successful, unmatched and negative PUBACKs", async 
     "rejected",
     "bad-ack",
     "explicit",
+    "long-reason",
+    "reason",
+    "user-property",
+    "truncated-reason",
+    "duplicate-reason",
+    "invalid-utf8",
   ]);
   t.after(broker.close);
-  for (const puback of ["unmatched", "rejected", "none", "accepted"])
+  for (const puback of [
+    "unmatched",
+    "rejected",
+    "none",
+    "accepted",
+    "rejected",
+    "rejected",
+    "unmatched",
+    "none",
+    "none",
+    "none",
+  ])
     assert.deepEqual(await exchangeMqtt(broker.target, attempt), {
       puback,
       received: false,
@@ -170,6 +188,7 @@ for (const version of ["3.1.1", "5.0"] as const) {
     const send = (payload: Buffer) =>
       exchangeMqtt(broker.target, {
         ...attempt,
+        packetId: broker.publications.length + 2,
         payload,
         matchesReceipt: (_, data) => {
           delivered.push(data);
@@ -188,7 +207,31 @@ for (const version of ["3.1.1", "5.0"] as const) {
       puback: "accepted",
       received: true,
     });
+    assert.equal(new Set(broker.packetIds).size, 3);
     assert.deepEqual(delivered, [receipt, receipt]);
     assert.deepEqual(broker.publications, [payload, conflict, payload]);
   });
 }
+
+test("a failed or cancelled receipt check cannot complete the exchange", async (t) => {
+  const broker = await mqttBroker("5.0", ["receipt", "receipt"]);
+  t.after(broker.close);
+  const controller = new AbortController();
+  for (const matchesReceipt of [
+    () => {
+      controller.abort();
+      return true;
+    },
+    () => {
+      throw new Error("receipt check failed");
+    },
+  ]) {
+    const signal = controller.signal.aborted
+      ? attempt.signal
+      : controller.signal;
+    assert.deepEqual(
+      await exchangeMqtt(broker.target, { ...attempt, signal, matchesReceipt }),
+      { puback: "accepted", received: false },
+    );
+  }
+});
