@@ -14,6 +14,12 @@ import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
 
+import {
+  localeEvidence,
+  verifyLocaleIsolation,
+  withoutReviewedFinding,
+} from "./locale-vex.mjs";
+
 export const trivyVersion = "0.76.2";
 const repository = "https://github.com/stanimirivanov/fleetiq-simulator";
 const limit = 256 * 1024 * 1024;
@@ -195,6 +201,63 @@ export function validateScan(value, id) {
         ...examples,
       ].join("\n"),
     );
+}
+
+/**
+ * A normal scan never needs an exception. Only reconsider a validated failure
+ * after all remaining findings independently pass the unchanged strict gate.
+ * @param {unknown} report
+ * @param {string} id
+ * @param {()=>void} verify
+ * @param {number} now
+ */
+export function qualifyScan(report, id, verify, now) {
+  try {
+    validateScan(report, id);
+  } catch (error) {
+    if (!(error instanceof ScanFailure)) throw error;
+    const remaining = withoutReviewedFinding(report);
+    if (!remaining) throw error;
+    try {
+      validateScan(remaining, id);
+    } catch {
+      throw error;
+    }
+    const evidence = localeEvidence(id, now);
+    verify();
+    return evidence;
+  }
+}
+
+/**
+ * Export a disposable stopped container by immutable ID. Read only the
+ * inventory and two pinned files, never unpacking paths onto the host.
+ * @param {string} id
+ * @param {string} directory
+ * @param {Parameters<typeof verifyLocaleIsolation>[0]} metadata
+ */
+function inspectLocales(id, directory, metadata) {
+  const archive = join(directory, "runtime.tar");
+  const container = run("docker", ["create", "--network", "none", id])
+    .toString()
+    .trim();
+  if (!/^[a-f0-9]{64}$/.test(container))
+    throw new Error("image-vex-runtime-invalid");
+  try {
+    run("docker", ["export", "--output", archive, container]);
+    const listing = run("tar", [
+      "-itf",
+      archive,
+      "--quoting-style=escape",
+    ]).toString();
+    verifyLocaleIsolation(metadata, listing, (path) =>
+      createHash("sha256")
+        .update(run("tar", ["-ixOf", archive, path]))
+        .digest("hex"),
+    );
+  } finally {
+    run("docker", ["rm", container]);
+  }
 }
 
 /**
@@ -416,14 +479,23 @@ export function qualify(preflight = false) {
     const scan = run(
       "trivy",
       [
-        ..."image --scanners vuln,secret --image-config-scanners secret --format json --quiet".split(
+        ..."image --scanners vuln,secret --image-config-scanners secret --list-all-pkgs --format json --quiet".split(
           " ",
         ),
         id,
       ],
       { cwd: directory, timeout: 600000 },
     );
-    validateScan(JSON.parse(scan.toString()), id);
+    const vex = qualifyScan(
+      JSON.parse(scan.toString()),
+      id,
+      () => inspectLocales(id, directory, metadata),
+      Date.now(),
+    );
+    if (vex)
+      console.log(
+        `image-vex: CVE-2026-146838 libc6 2.41-12+deb13u6 not_affected expires=${vex.expires}`,
+      );
     scanLayers(id, directory);
     const canaryContext = join(directory, "canary");
     mkdirSync(canaryContext);
@@ -459,7 +531,9 @@ export function qualify(preflight = false) {
       },
       image: { id, platform: "linux/amd64" },
       scanners: { trivy: trivyVersion, gitleaks: "8.30.1" },
+      ...(vex ? { vex } : {}),
       checks: [
+        ...(vex ? ["verified-locale-isolation"] : []),
         "restricted-runtime",
         "bounded-loopback-ack",
         "vulnerability-and-secret-scan",

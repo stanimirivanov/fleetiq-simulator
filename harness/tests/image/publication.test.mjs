@@ -10,6 +10,7 @@ import {
   validatePublicationReceipt,
   validatePublicationSource,
 } from "../../src/publication/image-publish.mjs";
+import { localeEvidence } from "../../src/qualification/image/locale-vex.mjs";
 import { publicationFixture } from "../../support/image-publish-fixture.mjs";
 
 const revision = "a".repeat(40);
@@ -197,4 +198,29 @@ test("native publication projects only immutable evidence and removes temporary 
   } finally {
     rmSync(fixture.directory, { recursive: true, force: true });
   }
+});
+
+test("publication rejects stale, missing, altered and cross-image locale evidence", (t) => {
+  const now = Date.parse("2026-12-24T00:00:00Z");
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const qualified = receipt();
+  qualified.checks.push("verified-locale-isolation");
+  const vex = localeEvidence(id, now);
+  const valid = { ...qualified, vex };
+  assert.equal(validatePublicationReceipt(valid, revision), valid);
+  for (const changed of [
+    qualified,
+    { ...receipt(), vex },
+    { ...valid, vex: { ...vex, expires: "2099" } },
+    { ...valid, image: { ...valid.image, id: `sha256:${"f".repeat(64)}` } },
+  ])
+    assert.throws(
+      () => validatePublicationReceipt(changed, revision),
+      /image-publication-qualification-invalid/,
+    );
+  t.mock.timers.setTime(Date.parse("2027-01-22T00:00:00Z"));
+  assert.throws(
+    () => validatePublicationReceipt(valid, revision),
+    /image-vex-expired/,
+  );
 });
