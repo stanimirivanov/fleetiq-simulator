@@ -5,6 +5,8 @@ For repository boundaries, agent instructions and verification commands, see
 
 The simulator validates a versioned Codec 8 or Codec 8 Extended record offline or sends it to an
 authorized local TCP listener using a private device identity file.
+The [provisional MQTT gateway](docs/mqtt.md) publishes synthetic counts to an
+explicitly permitted mutual-TLS test broker and retains unconfirmed events across restart.
 
 Linux is the supported runtime. Use the Node and pnpm pins in
 [package.json](package.json) and the scanner release defined in

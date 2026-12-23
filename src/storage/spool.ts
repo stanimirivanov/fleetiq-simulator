@@ -182,6 +182,18 @@ export class FileStore {
     return `/proc/self/fd/${this.#directory}/${name}`;
   }
 
+  /** Run private metadata operations under the pinned writer lock, retaining exclusive mode across commits. */
+  protected locked<T>(operation: (db: DatabaseSync, identity: string) => T): T {
+    const db = this.#db;
+    if (!db || this.#directory === undefined || !this.#lock)
+      throw new SpoolError("spool-io");
+    const dir = fstatSync(this.#directory);
+    const identity = [dir.dev, dir.ino, this.#lock.dev, this.#lock.ino].join(
+      "/",
+    );
+    return io(() => operation(db, identity));
+  }
+
   /** Returns only a checksum-verified body; absent state is distinct from corrupted state. */
   read(): string | undefined {
     let fd: number;

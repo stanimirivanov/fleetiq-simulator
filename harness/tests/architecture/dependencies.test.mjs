@@ -74,3 +74,21 @@ test("detects a cycle between otherwise allowed wire modules", () => {
     ["src/wire/codec8.ts:1 import-cycle"],
   );
 });
+
+test("confines TLS to the MQTT exchange adapter", () => {
+  assert.deepEqual(
+    codes(
+      checkArchitecture(
+        files({
+          "transport/mqtt.ts": 'import "node:tls";',
+          "transport/tcp.ts": 'import "node:tls";',
+          "session/state.ts": 'import "node:tls";',
+        }),
+      ),
+    ),
+    [
+      "src/session/state.ts:1 external-import",
+      "src/transport/tcp.ts:1 external-import",
+    ],
+  );
+});

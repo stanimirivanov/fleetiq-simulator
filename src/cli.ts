@@ -725,6 +725,56 @@ function selectRun(value: unknown) {
   throw new InputError("invalid-run-config");
 }
 
+/** The sole MQTT trust profile is the pinned synthetic gateway at a test broker on loopback. */
+type MqttConfig = import("./transport/mqtt.ts").MqttTarget & {
+  action: "init" | "publish" | "resume";
+  epoch: string;
+  count?: number;
+};
+
+let mqttValidator: ((value: unknown) => value is MqttConfig) | undefined;
+
+/** Rejects unreviewed broker options, identities, or commands before loading network code. */
+function selectMqtt(path: string, permission: string | undefined) {
+  const value = readInput(path, "spool");
+  mqttValidator ??= new Ajv2020({ ownProperties: true }).compile<MqttConfig>({
+    type: "object",
+    additionalProperties: false,
+    required: ["action", "version", "port", "ca", "cert", "key", "epoch"],
+    properties: {
+      action: { enum: ["init", "publish", "resume"] },
+      version: { enum: ["3.1.1", "5.0"] },
+      port: { type: "integer", minimum: 1, maximum: 65535 },
+      ca: { type: "string", minLength: 1 },
+      cert: { type: "string", minLength: 1 },
+      key: { type: "string", minLength: 1 },
+      epoch: { type: "string", pattern: "^[0-9a-f]{16}$", maxLength: 16 },
+      count: { type: "integer", minimum: -2147483648, maximum: 2147483647 },
+    } satisfies Record<keyof MqttConfig, object>,
+  });
+  if (
+    !mqttValidator(value) ||
+    (value.action === "publish") !== "count" in value ||
+    permission !== `127.0.0.1:${value.port}`
+  )
+    throw new InputError("invalid-run-config");
+  return value;
+}
+
+/** Interrupts backoff without consuming a further attempt or leaving a timer alive. */
+function waitForMqtt(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener("abort", finish, { once: true });
+    if (signal.aborted) finish();
+  });
+}
+
 /** Hashes normalized JSON inputs; only digests enter private checkpoint binding, never public receipts. */
 function digest(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -733,7 +783,7 @@ function digest(value: unknown): string {
 /** Pins and verifies one private input directory so later sibling reads cannot follow a replaced parent. */
 function openPlaybackRoot(
   path: string,
-  config: PlaybackRunConfig | FleetRunConfig,
+  config: PlaybackRunConfig | FleetRunConfig | MqttConfig,
 ) {
   const fd = fileOperation(
     () =>
@@ -989,13 +1039,68 @@ export async function runTcp(
       | import("./transport/fleet.ts").FleetResult
       | { status: "fleet-rejected"; overflows: 1 },
   ) => void = () => {},
+  observeMqtt: (
+    result: Awaited<ReturnType<typeof import("./session/mqtt.ts").runMqtt>>,
+  ) => void = () => {},
 ): Promise<number> {
   const [, flag, path] = args;
-  if (flag !== "--config" || !path || args.length !== 3) {
+  const mqtt = args[0] === "mqtt";
+  if (
+    flag !== "--config" ||
+    !path ||
+    (mqtt
+      ? args.length !== 5 || args[3] !== "--allow-test-target"
+      : args.length !== 3)
+  ) {
     report("usage");
     return 2;
   }
   try {
+    if (mqtt) {
+      const config = selectMqtt(path, args[4]);
+      const input = openPlaybackRoot(path, config);
+      try {
+        const { runMqtt } = await import("./session/mqtt.ts");
+        const { MqttStore } = await import("./storage/mqtt.ts");
+        const { exchangeMqtt } = await import("./transport/mqtt.ts");
+        const { mqttUplink, mqttReceipt, mqttClientId } = await import(
+          "./wire/mqtt.ts"
+        );
+        const { version, port, ca, cert, key, action, count, epoch } = config;
+        const store = new MqttStore(resolve(input.root, "private-mqtt"));
+        try {
+          const result = await runMqtt({
+            store,
+            action,
+            count,
+            epoch,
+            signal,
+            binding: digest([
+              mqttClientId,
+              mqttUplink,
+              mqttReceipt,
+              "gw01",
+              version,
+              port,
+              ca,
+              cert,
+            ]),
+            digest: (payload) => createHash("sha256").update(payload).digest(),
+            wait: waitForMqtt,
+            random: Math.random,
+            exchange: (attempt) =>
+              exchangeMqtt({ version, port, ca, cert, key }, attempt),
+          });
+          observeMqtt(result);
+          if (result.status === "cancelled") return 130;
+          return result.status === "parked" ? 3 : 0;
+        } finally {
+          store.close();
+        }
+      } finally {
+        input.close();
+      }
+    }
     const value = readInput(path);
     const task =
       args[0] === "udp"
@@ -1126,6 +1231,7 @@ if (
   if (
     args[0] === "command-fixture" ||
     args[0] === "run" ||
+    args[0] === "mqtt" ||
     args[0] === "resume" ||
     args[0] === "fault" ||
     args[0] === "fleet" ||
@@ -1149,6 +1255,7 @@ if (
             `${JSON.stringify({ status: receipt.status, packets: receipt.packets, acknowledged: receipt.acknowledged, denied: receipt.denied, disconnected: receipt.disconnected })}\n`,
           ),
         (receipt) => process.stdout.write(`${JSON.stringify(receipt)}\n`),
+        (result) => process.stdout.write(`${JSON.stringify(result)}\n`),
       );
     } finally {
       process.off("SIGINT", cancel);
