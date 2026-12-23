@@ -45,6 +45,7 @@ harness/
   docs/                    canonical standards and failure learning
 .github/workflows/         provider installation and invocation wiring
 .githooks/pre-commit       thin adapter to harness hook policy
+.githooks/pre-push         live security checks on outgoing branches
 ```
 
 | Owner | State or effects owned | Allowed production dependencies |
@@ -95,14 +96,21 @@ thresholds. A failing group stops verification. The live advisory
 database changes over time, so record the run outcome rather than treating it
 as a permanent clearance. The install commands and scanner checksum are in CI.
 
-To enable the optional hook, first inspect `git config --get core.hooksPath` and
+To enable the optional hooks, first inspect `git config --get core.hooksPath` and
 preserve any hooks already in use. Then run
-`git config --local core.hooksPath .githooks` if appropriate. The hook checks
+`git config --local core.hooksPath .githooks` if appropriate. The pre-commit hook checks
 staged changes by requiring tracked and unignored worktree contents to match
 the index before it runs `pnpm floor` followed by `pnpm check:fast`. Fetch
 `origin/main` before committing so the floor gate has its immutable local
 baseline. Stage the intended files or isolate unrelated edits in another checkout. CI is the authority because local hooks
 can be bypassed and ignored build/dependency inputs are local.
+
+Before a branch push, the pre-push hook checks that the outgoing tip is HEAD
+and the index and tracked files match it. It runs `pnpm security` once for
+that tip, including the live product and harness audits and pinned Gitleaks.
+A finding or scanner failure stops the push. Check out other tips individually.
+Tag-only updates and deletions do not run the branch check. Image scanning
+remains separate. Run `pnpm image:qualify` for the container checks.
 
 Progressive hardening:
 

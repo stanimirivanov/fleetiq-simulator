@@ -14,13 +14,14 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { auditHarness, evaluateAudit } from "../../src/security/audit.mjs";
 
+// Synthetic policy inputs exercise the historical exception controls only.
 const approval = {
   approved: true,
   advisory: "GHSA-fc5q-39xc-vjpf",
   owner: "stanimirivanov",
   expiresAt: "2026-11-25T00:00:00Z",
   lockSha256:
-    "5844c38ad0879d637de831d1e8ac90edd495ee935925eaf93fb36f73323ddb9a",
+    "68e7ac047796c9612427b42d0514c2b7bb61b2e150eb13d3c0cc2e0660dd9053",
 };
 const paths = [
   ".>@stylistic/eslint-plugin>picomatch",
@@ -263,4 +264,13 @@ test("audit tool failure retains private native evidence and emits only a fixed 
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("the archived approval cannot admit a finding on the updated lock even with a historical clock", () => {
+  const archived = readFileSync(
+    new URL("../../config/audit-exception.json", import.meta.url),
+    "utf8",
+  );
+  assert.equal(JSON.parse(archived).approved, false);
+  assert.throws(() => check(report(), { ...scope, approval: archived }, now));
 });

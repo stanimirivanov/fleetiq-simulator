@@ -146,3 +146,36 @@ esac
     "{}\n",
   );
 });
+
+test("pre-push audits the exact outgoing branch once and propagates scanner failure", (context) => {
+  const { root, base, write, git } = fixture(context);
+  const hook = new URL("../../../.githooks/pre-push", import.meta.url).pathname;
+  write("bin/pnpm", '#!/bin/sh\necho "$@"\nexit "$AUDIT_STATUS"\n');
+  chmodSync(join(root, "bin/pnpm"), 0o700);
+  const update = `refs/heads/main ${base} refs/heads/main ${"0".repeat(40)}\n`;
+  const run = (input = update, status = 0) =>
+    spawnSync("sh", [hook], {
+      cwd: root,
+      input,
+      encoding: "utf8",
+      timeout: 10000,
+      env: {
+        ...process.env,
+        PATH: `${root}/bin:${process.env.PATH}`,
+        AUDIT_STATUS: String(status),
+      },
+    });
+  const clean = run(update + update);
+  assert.equal(clean.status, 0, clean.stderr);
+  assert.equal(clean.stdout, "security\n");
+  assert.equal(run(update, 7).status, 7);
+  assert.equal(run(update.replace(base, "1".repeat(40))).status, 1);
+  assert.equal(
+    run(`(delete) ${"0".repeat(40)} refs/heads/old ${base}\n`, 7).status,
+    0,
+  );
+  write("package.json", "{}\n");
+  assert.equal(run().status, 1);
+  git(["add", "package.json"]);
+  assert.equal(run().status, 1);
+});

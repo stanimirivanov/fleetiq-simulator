@@ -1,5 +1,5 @@
 {
-  "approved": true,
+  "approved": false,
   "advisory": "GHSA-fc5q-39xc-vjpf",
   "owner": "stanimirivanov",
   "expiresAt": "2026-11-25T00:00:00Z",
