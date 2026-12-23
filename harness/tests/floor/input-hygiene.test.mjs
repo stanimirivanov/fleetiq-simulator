@@ -174,6 +174,21 @@ test("pre-push audits the exact outgoing branch once and propagates scanner fail
     run(`(delete) ${"0".repeat(40)} refs/heads/old ${base}\n`, 7).status,
     0,
   );
+  write(
+    "bin/pnpm",
+    '#!/bin/sh\necho "$@"\nif [ "$1" = image:qualify ]; then exit 9; fi\nexit "$AUDIT_STATUS"\n',
+  );
+  git(["config", "fleetiq.imagePrePush", "warn"]);
+  const warning = run(update + update);
+  assert.equal(warning.status, 0);
+  assert.equal(warning.stdout, "security\nimage:qualify --preflight\n");
+  assert.match(warning.stderr, /image preflight failed/);
+  assert.equal(run(update, 7).status, 7);
+  git(["config", "fleetiq.imagePrePush", "required"]);
+  assert.equal(run().status, 9);
+  git(["config", "fleetiq.imagePrePush", "typo"]);
+  assert.equal(run().status, 1);
+  git(["config", "--unset", "fleetiq.imagePrePush"]);
   write("package.json", "{}\n");
   assert.equal(run().status, 1);
   git(["add", "package.json"]);

@@ -109,8 +109,13 @@ Before a branch push, the pre-push hook checks that the outgoing tip is HEAD
 and the index and tracked files match it. It runs `pnpm security` once for
 that tip, including the live product and harness audits and pinned Gitleaks.
 A finding or scanner failure stops the push. Check out other tips individually.
-Tag-only updates and deletions do not run the branch check. Image scanning
-remains separate. Run `pnpm image:qualify` for the container checks.
+Tag-only updates and deletions do not run the branch check. Image checks require explicit local Docker access.
+Set `git config --local fleetiq.imagePrePush warn` to run the full image gate
+before each branch push and report failures, or use `required` to block on
+failure. The default `off` runs only the mandatory source security checks.
+All modes leave CI and publication checks unchanged. The hook uses
+`pnpm image:qualify --preflight`, which leaves any previous qualification
+receipt untouched and removes the temporary candidate tag after the run.
 
 Progressive hardening:
 

@@ -150,6 +150,15 @@ to the pinned base images and current vulnerability database. The PR image
 workflow installs checksum-pinned scanners and runs the same command; it does
 not publish an image. Keep `pnpm check` and `pnpm security` as the source gates.
 
+Run `pnpm image:qualify --preflight` before pushing to see the same diagnostics
+without replacing a local qualification receipt. With [Git hooks enabled](harness/docs/HARNESS.md),
+`git config --local fleetiq.imagePrePush warn` runs this check on branch pushes.
+Use `required` to block failed pushes. Docker checks default to `off` locally.
+CI always enforces the image gate. A rejected scan reports total blocking
+vulnerabilities and secret findings, with up to five sanitized advisory IDs,
+package names, installed versions and fixes. `fix=unavailable` means the
+scanner supplied no fixed version. Secret matches and paths stay private.
+
 The gate runs validate, encode and bounded loopback TCP login/frame/ACK through
 the compiled CLI with a read-only root, UID/GID 65532, no capabilities,
 no-new-privileges, no external network, and bounded memory/CPU/processes. It scans

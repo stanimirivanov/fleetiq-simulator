@@ -92,3 +92,71 @@ test("layer identity checks honor file boundaries instead of mistaking runtime c
     /image-layers-invalid/,
   );
 });
+
+test("scan diagnostics count all blockers but expose only bounded package metadata", () => {
+  const high = {
+    Severity: "HIGH",
+    VulnerabilityID: "CVE-2026-146838",
+    PkgName: "libc6",
+    InstalledVersion: "2.41-12+deb13u6",
+    Description: "private details",
+    PkgPath: "/private/path",
+  };
+  const report = {
+    SchemaVersion: 2,
+    ArtifactType: "container_image",
+    Metadata: { ImageID: id },
+    Results: [
+      { Vulnerabilities: [high, { Severity: "LOW" }] },
+      {
+        Secrets: [{ Match: "private credential" }],
+        Vulnerabilities: [
+          { ...high, Severity: "CRITICAL", FixedVersion: "2.42-1" },
+          {
+            ...high,
+            PkgName: "bad\n::error::private",
+            InstalledVersion: "x".repeat(256),
+            VulnerabilityID: "private",
+            FixedVersion: "/private/file",
+          },
+          ...Array(5).fill(high),
+        ],
+      },
+    ],
+  };
+  assert.throws(
+    () => validateScan(report, id),
+    (error) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /^image-scan-secret/);
+      assert.match(
+        error.message,
+        /Blocking vulnerabilities=8, secret findings=1/,
+      );
+      assert.match(
+        error.message,
+        /HIGH CVE-2026-146838 libc6 2\.41-12\+deb13u6 fix=unavailable/,
+      );
+      assert.match(
+        error.message,
+        /CRITICAL CVE-2026-146838 libc6 2\.41-12\+deb13u6 fix=2\.42-1/,
+      );
+      assert.doesNotMatch(error.message, /private|::error::|xxx|LOW/);
+      assert.equal(error.message.match(/^(HIGH|CRITICAL) /gm)?.length, 5);
+      return true;
+    },
+  );
+  assert.throws(
+    () => validateScan({ ...report, Metadata: { ImageID: "other" } }, id),
+    /^Error: image-scan-invalid$/,
+  );
+  for (const finding of [null, {}, { Severity: "OTHER" }])
+    assert.throws(
+      () =>
+        validateScan(
+          { ...report, Results: [{ Vulnerabilities: [finding] }] },
+          id,
+        ),
+      /image-scan-invalid/,
+    );
+});

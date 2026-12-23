@@ -19,5 +19,19 @@ if [ "$check" = true ]; then
     echo 'pre-push: audit requires tracked files and index to match HEAD.' >&2
     exit 1
   fi
-  exec pnpm security
+  pnpm security
+
+  # Docker access is opt-in per checkout. A warning never qualifies an image.
+  mode=$(git config --local --default off --get fleetiq.imagePrePush)
+  case "$mode" in
+    off) ;;
+    required) exec pnpm image:qualify --preflight ;;
+    warn)
+      if ! pnpm image:qualify --preflight; then
+        echo 'pre-push: image preflight failed. CI image qualification remains required.' >&2
+      fi ;;
+    *)
+      echo 'pre-push: fleetiq.imagePrePush must be off, warn or required.' >&2
+      exit 1 ;;
+  esac
 fi

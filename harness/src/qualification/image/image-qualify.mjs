@@ -111,6 +111,40 @@ export function validateImage(value, revision, fingerprint) {
   return /** @type {string} */ (v.Id);
 }
 
+/** Only this error type may carry multiple lines through the CLI redaction boundary. */
+class ScanFailure extends Error {}
+
+/** @typedef {{Severity?:string,VulnerabilityID?:unknown,PkgName?:unknown,InstalledVersion?:unknown,FixedVersion?:unknown}} Finding */
+
+/** Withhold opaque identifiers even when they resemble package metadata.
+ * @param {unknown} value
+ * @param {RegExp} pattern
+ */
+const field = (value, pattern) =>
+  typeof value === "string" && pattern.test(value) && !/[0-9]{15}/u.test(value)
+    ? value
+    : "[withheld]";
+
+/** Support Debian epochs and revision suffixes within a single log token. @param {unknown} value */
+const version = (value) => field(value, /^[0-9][A-Za-z0-9.+:~_-]{0,63}$/u);
+
+/**
+ * Treat scanner metadata as untrusted. Never include paths, descriptions, matches
+ * or arbitrary strings in logs, including workflow commands and control bytes.
+ * @param {Finding} finding
+ */
+function describeFinding(finding) {
+  const advisory = field(
+    finding.VulnerabilityID,
+    /^(?:CVE-[0-9]{4}-[0-9]{4,12}|GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})$/u,
+  );
+  const name = field(finding.PkgName, /^[a-z0-9][a-z0-9.+_-]{0,63}$/u);
+  const fix = finding.FixedVersion
+    ? version(finding.FixedVersion)
+    : "unavailable";
+  return `${finding.Severity} ${advisory} ${name} ${version(finding.InstalledVersion)} fix=${fix}`;
+}
+
 /**
  * Requires an attributable Trivy report and rejects secrets at every severity.
  * Vulnerability policy matches the repository's HIGH/CRITICAL dependency gate.
@@ -119,7 +153,7 @@ export function validateImage(value, revision, fingerprint) {
  */
 export function validateScan(value, id) {
   const v =
-    /** @type {{SchemaVersion?:number,ArtifactType?:string,Metadata?:{ImageID?:string},Results?:{Vulnerabilities?:{Severity?:string}[],Secrets?:unknown[]}[]}} */ (
+    /** @type {{SchemaVersion?:number,ArtifactType?:string,Metadata?:{ImageID?:string},Results?:{Vulnerabilities?:Finding[],Secrets?:unknown[]}[]}} */ (
       value
     );
   if (
@@ -130,24 +164,37 @@ export function validateScan(value, id) {
     v.Results.length === 0
   )
     throw new Error("image-scan-invalid");
+  let secrets = 0;
+  let blockers = 0;
+  const examples = [];
   for (const result of v.Results) {
     if (!result || typeof result !== "object" || Array.isArray(result))
       throw new Error("image-scan-invalid");
-    if (
-      result.Secrets !== undefined &&
-      (!Array.isArray(result.Secrets) || result.Secrets.length > 0)
-    )
-      throw new Error("image-scan-secret");
-    if (
-      result.Vulnerabilities !== undefined &&
-      (!Array.isArray(result.Vulnerabilities) ||
-        result.Vulnerabilities.some(
-          (finding) =>
-            !["UNKNOWN", "LOW", "MEDIUM"].includes(finding.Severity ?? ""),
-        ))
-    )
-      throw new Error("image-scan-vulnerability");
+    if (result.Secrets !== undefined) {
+      if (!Array.isArray(result.Secrets)) throw new Error("image-scan-invalid");
+      secrets += result.Secrets.length;
+    }
+    if (result.Vulnerabilities === undefined) continue;
+    if (!Array.isArray(result.Vulnerabilities))
+      throw new Error("image-scan-invalid");
+    for (const finding of result.Vulnerabilities) {
+      if (!finding || typeof finding.Severity !== "string")
+        throw new Error("image-scan-invalid");
+      if (["UNKNOWN", "LOW", "MEDIUM"].includes(finding.Severity)) continue;
+      if (finding.Severity !== "HIGH" && finding.Severity !== "CRITICAL")
+        throw new Error("image-scan-invalid");
+      blockers++;
+      if (examples.length < 5) examples.push(describeFinding(finding));
+    }
   }
+  if (blockers || secrets)
+    throw new ScanFailure(
+      [
+        secrets ? "image-scan-secret" : "image-scan-vulnerability",
+        `Blocking vulnerabilities=${blockers}, secret findings=${secrets}`,
+        ...examples,
+      ].join("\n"),
+    );
 }
 
 /**
@@ -297,13 +344,15 @@ function scanLayers(id, directory) {
 /**
  * Qualifies one frozen candidate; no registry publication or promotion is performed.
  * Receipts identify both Git ancestry and actual source bytes for dirty worktrees.
+ * @param {boolean} [preflight] Run every check without replacing the local qualification receipt.
  */
-export function qualify() {
+export function qualify(preflight = false) {
   const root = process.cwd();
   const directory = mkdtempSync(join(tmpdir(), "fleetiq-image-"));
   const tag = `fleetiq-simulator:${directory.split("/").at(-1)?.toLowerCase()}`;
   const canary = `${tag}-canary`;
-  rmSync(join(root, ".verification/image.json"), { force: true });
+  if (!preflight)
+    rmSync(join(root, ".verification/image.json"), { force: true });
   try {
     if (
       JSON.parse(run("trivy", ["--version", "--format", "json"]).toString())
@@ -394,6 +443,10 @@ export function qualify() {
     if (!rejected) throw new Error("image-canary-not-detected");
     if (sourceSnapshot(root).fingerprint !== snapshot.fingerprint)
       throw new Error("image-source-changed");
+    if (preflight) {
+      console.log("image-preflight-passed");
+      return;
+    }
     const receipt = {
       schemaVersion: 1,
       status: "qualified",
@@ -437,6 +490,11 @@ export function qualify() {
       stdio: "ignore",
       timeout: 30000,
     });
+    if (preflight)
+      spawnSync("docker", ["image", "rm", tag], {
+        stdio: "ignore",
+        timeout: 30000,
+      });
     rmSync(directory, { recursive: true, force: true });
   }
 }
@@ -446,11 +504,12 @@ if (
   import.meta.url === pathToFileURL(resolve(process.argv[1])).href
 ) {
   try {
-    qualify();
+    qualify(process.argv[2] === "--preflight");
   } catch (error) {
     console.error(
-      error instanceof Error &&
-        /^image-[a-z-]+(?:: [a-z]+)?$/.test(error.message)
+      error instanceof ScanFailure ||
+        (error instanceof Error &&
+          /^image-[a-z-]+(?:: [a-z]+)?$/.test(error.message))
         ? error.message
         : "image-qualification-failed",
     );
