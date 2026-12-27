@@ -83,3 +83,63 @@ test("the private spool replays T5 across process restart after E1 journals", ()
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("an interrupted loss commit restores the retained record or the exact open range, never both", () => {
+  for (const stage of ["before-rename", "after-rename", "after-sync"]) {
+    const dir = mkdtempSync(join(tmpdir(), "canrover-skip-"));
+    let interrupt = false;
+    let store = new MqttStore(dir, (point) => {
+      if (interrupt && point === stage) throw new SpoolError("spool-io");
+    });
+    try {
+      const { sender } = confirmedPair(store);
+      sender.captureUnencodable("t");
+      const wrapped = sender.send();
+      assert.ok(wrapped);
+      // Reopen to drive a fresh handle, preserving the unjournaled pair.
+      store.close();
+      store = new MqttStore(dir, (point) => {
+        if (interrupt && point === stage) throw new SpoolError("spool-io");
+      });
+      const replay = new CanRoverQueues({ store, sha256, start: "reboot" });
+      const c = replay.connect();
+      assert.ok(c);
+      replay.grant(c, ackTopic, 1);
+      const frames = [
+        replay.send(),
+        replay.send(),
+        replay.send(),
+        replay.send(),
+      ];
+      for (const row of frames) {
+        assert.ok(row);
+        replay.puback(c, row.packetId);
+      }
+      assert.equal(
+        replay.receive(c, {
+          topic: ackTopic,
+          retain: false,
+          qos: 1,
+          bytes: mixed,
+        }).length,
+        2,
+      );
+      replay.advanceTo(120000);
+      interrupt = true;
+      assert.throws(() => replay.skipStuck("t", 17193), /spool-io/);
+      assert.throws(() => replay.send(), /spool-io/);
+      store.close();
+      store = new MqttStore(dir);
+      const fresh = new CanRoverQueues({ store, sha256, start: "reboot" });
+      const retained = stage === "before-rename";
+      assert.deepEqual(fresh.status("t").unsent, retained ? [17193] : []);
+      assert.deepEqual(
+        fresh.status("t").drop,
+        retained ? undefined : { from: 17193, to: 17193, recs: 1, stuck: 1 },
+      );
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});

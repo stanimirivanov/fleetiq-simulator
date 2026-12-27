@@ -4,17 +4,27 @@ import {
   canRoverPrefix,
   canRoverReceipts,
 } from "../wire/canrover.ts";
-import { type QueueKind, queueRecord } from "../wire/canrover-queue.ts";
 import {
+  isStored,
+  type QueueKind,
+  queueRecord,
+  recoveryPayload,
+} from "../wire/canrover-queue.ts";
+import {
+  appendGap,
+  combine,
   firstRetainedSequence,
-  type Log,
   mount,
   occupied,
+  openRange,
+  overwriteCount,
   type Ring,
+  releaseReport,
   reservation,
   ringOf,
   type Start,
 } from "./canrover-journal.ts";
+import { Window } from "./canrover-window.ts";
 import { type CheckpointStore, SpoolError } from "./spool.ts";
 
 /** The caller supplies SHA-256 as lowercase hexadecimal for each stable record. */
@@ -28,46 +38,6 @@ type Options = {
 } & Start;
 
 const order = ["e", "t"] as const;
-
-/** Read and send positions advance separately from the durable cursor. */
-class Window {
-  oldest: number;
-  nextSend: number;
-  backlog = false;
-
-  /** Once entered, history lasts through the last queued send on this connection. */
-  update(next: number, limit: number) {
-    this.nextSend = Math.max(this.nextSend, this.oldest);
-    while (this.confirmed.has(this.nextSend)) this.nextSend++;
-    let count = next - this.nextSend;
-    for (const sq of this.confirmed) if (sq >= this.nextSend) count--;
-    if (count > limit) this.backlog = true;
-    if (count === 0) this.backlog = false;
-  }
-
-  readonly pending = new Map<
-    number,
-    { b: number; digest: string; sentAtMs?: number }
-  >();
-  readonly confirmed = new Set<number>();
-
-  /** Out-of-order confirmations stay volatile until the oldest hole closes. */
-  confirm({ b, sq, digest }: CanRoverReceipt) {
-    const sent = this.pending.get(sq);
-    if (sent?.b !== b || sent.digest !== digest) return false;
-    this.pending.delete(sq);
-    this.confirmed.add(sq);
-    while (this.confirmed.delete(this.oldest)) this.oldest++;
-    return true;
-  }
-
-  /** Initially every record retained by the journal needs a queued send. */
-  constructor(log: Log, limit: number) {
-    this.oldest = firstRetainedSequence(log);
-    this.nextSend = this.oldest;
-    this.update(log.next, limit);
-  }
-}
 
 /** Build an owned publication for the synthetic device. Only queued sends get MQTT slots. */
 function publication(kind: QueueKind, b: number, sq: number, history: boolean) {
@@ -107,6 +77,11 @@ export class CanRoverQueues {
   #granted = false;
   readonly #flights = new Map<number, number>();
   #packetId = 1;
+
+  // Send order disambiguates progress at identical virtual timestamps.
+  #ordinal = 0;
+  readonly #recoveries = new Map<string, number>();
+  readonly #reportAfter = { t: 0, e: 0 };
   #failure?: "spool-io" | "invalid-jitter";
 
   /** Provision a synthetic sequence origin and persist the boot before connecting. */
@@ -177,6 +152,102 @@ export class CanRoverQueues {
     return this.#append(captured);
   }
 
+  /** Capture the pinned invalid body under a header readable by this simulated device. */
+  captureUnencodable(ring: Ring, version: 1 | 2 = 1) {
+    this.#check();
+    if ((ring !== "t" && ring !== "e") || (version !== 1 && version !== 2))
+      throw new SpoolError("spool-invalid");
+    this.#append([version === 1 ? `stored-${ring}` : `opaque-${ring}`]);
+  }
+
+  /** Model device flash loss independently of failures in the simulator's own store. */
+  failWrite(ring: Ring) {
+    this.#check();
+    if (ring !== "t" && ring !== "e") throw new SpoolError("spool-invalid");
+    const sq = appendGap(this.#state, ring);
+    const log = this.#state[ring];
+    log.drop = combine(log.drop, { from: sq, to: sq, recs: 1, stuck: 0 });
+    const window = this.#windows[ring];
+    window.retire(sq);
+    window.update(log.next, this.#limit);
+    this.#commit();
+    this.#queueReports();
+  }
+
+  /** Simulate a local USB action on one currently stuck sequence. Repeats are inert. */
+  skipStuck(ring: Ring, sq: number) {
+    this.#check();
+    const window = this.#windows[ring];
+    if (!window?.stuck.has(sq)) return false;
+    this.#overwrite(ring, sq);
+    this.#commit();
+    this.#queueReports();
+    return true;
+  }
+
+  /** Release physical storage, counting only unconfirmed records as losses. */
+  #overwrite(ring: Ring, sq: number) {
+    const log = this.#state[ring];
+    const window = this.#windows[ring];
+    const row = log.rows[sq - firstRetainedSequence(log)];
+    if (!row || row[1] === null) return;
+    const [b, kind] = row;
+    this.#bytes[ring] -= queueRecord(kind, b, sq).length;
+    row[1] = null;
+    if (sq < window.oldest || window.confirmed.has(sq)) return;
+    if (typeof kind === "object") releaseReport(this.#state, sq, kind, false);
+    log.drop = combine(log.drop, {
+      from: sq,
+      to: sq,
+      recs: 1,
+      stuck: Number(window.stuck.has(sq)),
+    });
+    window.retire(sq);
+    window.update(log.next, this.#limit);
+  }
+
+  /** Only this explicit capture may overwrite the oldest rows of a full ring. */
+  captureWithOverflow(kind: "evt" | "alm" | "diag" | "tlm") {
+    this.#check();
+    if (!["evt", "alm", "diag", "tlm"].includes(kind))
+      throw new SpoolError("spool-invalid");
+    const ring = ringOf(kind);
+    const log = this.#state[ring];
+    const count = overwriteCount(this.#state, this.#bytes[ring], kind);
+    const first = firstRetainedSequence(log);
+    for (let i = 0; i < count; i++) this.#overwrite(ring, first + i);
+    log.rows.splice(0, count);
+    const live = this.#append([kind]);
+    this.#queueReports();
+    return live;
+  }
+
+  /** Freeze one final range per drained ring. Preserve it if E cannot yet fit the event. */
+  #queueReports() {
+    if (!this.#granted) return;
+    for (const ring of order) {
+      const log = this.#state[ring];
+      if (
+        !log.drop ||
+        log.report !== undefined ||
+        this.#windows[ring].backlog ||
+        this.#nowMs < this.#reportAfter[ring]
+      )
+        continue;
+      const report = { ring, ...log.drop };
+      try {
+        reservation(this.#state, this.#bytes, [report]);
+      } catch (error) {
+        if (error instanceof SpoolError && error.category === "spool-capacity")
+          continue;
+        throw error;
+      }
+      log.report = this.#state.e.next;
+      delete log.drop;
+      this.#append([report]);
+    }
+  }
+
   /** A new clean connection owns the subscription and all following MQTT acknowledgements. */
   connect() {
     this.#check();
@@ -192,7 +263,7 @@ export class CanRoverQueues {
     if (
       !Number.isSafeInteger(ms) ||
       ms < this.#nowMs ||
-      ms > Number.MAX_SAFE_INTEGER - 1080000
+      ms > Number.MAX_SAFE_INTEGER - 86400000
     )
       throw new RangeError("invalid-time");
     for (const ring of order) {
@@ -212,17 +283,30 @@ export class CanRoverQueues {
       for (const sentAtMs of this.#flights.values())
         deadline = Math.min(deadline, sentAtMs + 30000);
       for (const ring of order) {
-        const window = this.#windows[ring];
-        const oldest = window.pending.get(window.oldest);
-        if (oldest?.sentAtMs !== undefined)
-          deadline = Math.min(deadline, oldest.sentAtMs + 120000);
+        deadline = Math.min(deadline, this.#windows[ring].ordinaryDeadline());
       }
+
+      // A late receipt can expose a send whose own timeout is already past.
+      deadline = Math.max(deadline, this.#nowMs);
+      for (const ring of order)
+        this.#windows[ring].expireRecoveries(Math.min(ms, deadline));
       if (ms >= deadline) {
+        for (const ring of order) {
+          const window = this.#windows[ring];
+          const oldest = window.pending.get(window.oldest);
+          if (
+            oldest &&
+            window.ordinaryDeadline() <= deadline &&
+            oldest.progress
+          )
+            oldest.timeouts++;
+        }
         this.#nowMs = deadline;
         this.disconnect(this.#connection);
       }
     }
     this.#nowMs = ms;
+    this.#queueReports();
   }
 
   /** Rewind each sender independently, preserving out-of-order receipts until reboot. */
@@ -261,18 +345,32 @@ export class CanRoverQueues {
     if (!this.#connection || connection !== this.#connection || this.#granted)
       return;
     if (topic !== canRoverAck || qos !== 1) this.disconnect(connection);
-    else this.#granted = true;
+    else {
+      this.#granted = true;
+      this.#reportAfter.e = this.#reportAfter.t = 0;
+      this.#queueReports();
+    }
   }
 
   /** Snapshot sequence numbers within this epoch without exposing the retained buffers. */
   status(ring: Ring) {
     this.#check();
-    const { pending, oldest, confirmed, nextSend, backlog } =
+    const { pending, oldest, confirmed, nextSend, backlog, stuck } =
       this.#windows[ring];
     const queued = [];
     for (let i = nextSend; i < this.#state[ring].next; i++)
       if (!confirmed.has(i)) queued.push(i);
-    return { oldest, pending: [...pending.keys()], unsent: queued, backlog };
+    const drop = openRange(this.#state[ring], this.#state.e);
+    return {
+      ...(drop ? { drop } : {}),
+      oldest,
+      pending: [...pending.keys()],
+      unsent: queued,
+      backlog,
+      ...(stuck.size
+        ? { reason: "queue.stuck", stuck: [...stuck.keys()] }
+        : {}),
+    };
   }
 
   /** Positive and negative broker replies both settle only their own MQTT slot. */
@@ -296,43 +394,107 @@ export class CanRoverQueues {
     )
       return [];
     const entries = canRoverReceipts(topic, bytes);
-    return (
+    const transferred =
       entries?.filter((entry) => {
         const window = this.#windows[entry.ring];
-        if (!window.confirm(entry)) return false;
+        const sent = window.confirm(entry);
+        if (!sent) return false;
+        if (sent.sentAtMs !== undefined)
+          for (const ring of order)
+            this.#windows[ring].progress(sent.ordinal, this.#nowMs);
+        if (entry.ring === "e") {
+          const events = this.#state.e;
+          const row = events.rows[entry.sq - firstRetainedSequence(events)];
+          if (row?.[1] && typeof row[1] === "object") {
+            const report = row[1];
+            const accepted = entry.outcome === "accepted";
+            releaseReport(this.#state, entry.sq, report, accepted);
+            if (!accepted)
+              this.#reportAfter[report.ring] = this.#nowMs + 900000;
+            this.#bytes.e -= queueRecord(report, row[0], entry.sq).length;
+            row[1] = null;
+          }
+        }
         window.update(this.#state[entry.ring].next, this.#limit);
         return true;
-      }) ?? []
-    );
+      }) ?? [];
+    if (transferred.length) this.#queueReports();
+    return transferred;
+  }
+
+  /** A repeat refreshes the same identity in the device-wide rolling day. */
+  #deferUntil(key: string) {
+    for (const [id, expiry] of this.#recoveries)
+      if (expiry <= this.#nowMs) this.#recoveries.delete(id);
+    if (!this.#recoveries.has(key) && this.#recoveries.size >= 10)
+      return Math.min(...this.#recoveries.values());
+    this.#recoveries.set(key, this.#nowMs + 86400000);
   }
 
   /** Transmit one queued record, subject to the shared broker window. */
   send() {
     this.#check();
-    if (!this.#granted || this.#flights.size >= this.#limit) return;
+    if (!this.#granted) return;
+    this.#queueReports();
+    if (this.#flights.size >= this.#limit) return;
     for (const ring of order) {
       const window = this.#windows[ring];
       const log = this.#state[ring];
-      if (window.nextSend - window.oldest >= 128) continue;
-      const sq = window.nextSend;
-      const row = log.rows[sq - firstRetainedSequence(log)];
-      if (!row) continue;
-      const [b, kind] = row;
-      const digest = this.#sha256(queueRecord(kind, b, sq)).slice(0, 32);
-      window.pending.set(sq, { b, digest, sentAtMs: this.#nowMs });
-      while (this.#flights.has(this.#packetId))
-        this.#packetId = (this.#packetId % 65535) + 1;
-      const packetId = this.#packetId;
-      this.#packetId = (packetId % 65535) + 1;
-      this.#flights.set(packetId, this.#nowMs);
-      const sent = {
-        ...publication(kind, b, sq, window.backlog),
-        qos: 1,
-        packetId,
-      };
-      window.nextSend++;
-      window.update(log.next, this.#limit);
-      return sent;
+      for (;;) {
+        const sq = window.candidate(this.#nowMs);
+        if (sq - window.oldest >= 128) break;
+        const row = log.rows[sq - firstRetainedSequence(log)];
+        if (!row || row[1] === null) break;
+        const [b, kind] = row;
+        const raw = queueRecord(kind, b, sq);
+        const digest = this.#sha256(raw).slice(0, 32);
+        const timeouts = window.pending.get(sq)?.timeouts ?? 0;
+        const stored = isStored(kind);
+        const recovery = stored || timeouts >= 5;
+        if (recovery) {
+          const due = this.#deferUntil(`${ring}/${b}/${sq}`);
+          if (due !== undefined) {
+            window.stuck.set(sq, due);
+            window.advance(sq, log.next, this.#limit);
+            this.#queueReports();
+            continue;
+          }
+        }
+        const frame = recovery
+          ? {
+              ring,
+              b,
+              sq,
+              topic: `${canRoverPrefix}recover`,
+              retain: false,
+              h: undefined,
+              payload: recoveryPayload(ring, b, sq, raw, digest, stored),
+            }
+          : publication(kind, b, sq, window.backlog);
+        window.pending.set(sq, {
+          b,
+          digest,
+          sentAtMs: this.#nowMs,
+          ordinal: ++this.#ordinal,
+          progress: false,
+          timeouts,
+          stored,
+        });
+        while (this.#flights.has(this.#packetId))
+          this.#packetId = (this.#packetId % 65535) + 1;
+        const packetId = this.#packetId;
+        this.#packetId = (packetId % 65535) + 1;
+        this.#flights.set(packetId, this.#nowMs);
+        const sent = {
+          ...frame,
+          qos: 1,
+          packetId,
+        };
+        if (window.stuck.has(sq)) window.stuck.set(sq, this.#nowMs + 3600000);
+        window.advance(sq, log.next, this.#limit);
+        this.#queueReports();
+        return sent;
+      }
     }
   }
 }

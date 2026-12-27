@@ -1,5 +1,31 @@
+/** Version 2 uses the same device layout but is opaque to the pinned server. */
+type StoredKind = "stored-t" | "stored-e" | "opaque-t" | "opaque-e";
+
+/** A permanent local encoding failure has no ordinary publication. */
+export function isStored(kind: QueueKind): kind is StoredKind {
+  return (
+    kind === "stored-t" ||
+    kind === "stored-e" ||
+    kind === "opaque-t" ||
+    kind === "opaque-e"
+  );
+}
+
+/** A ring's inclusive loss range counts actual losses, including a stuck subset. */
+export type DropRange = {
+  from: number;
+  to: number;
+  recs: number;
+  stuck: number;
+};
+
+/** A frozen queue.dropped event always travels on E, whichever ring lost records. */
+export type DropReport = DropRange & { ring: "e" | "t" };
+
 /** Versioned fixture identifiers. Only the sender creates boot and reset events. */
 export type QueueKind =
+  | StoredKind
+  | DropReport
   | "tlm"
   | "diag"
   | "alm"
@@ -51,7 +77,26 @@ const templates = {
  * Use E1's timing for a synthetic +3000 ms NTP clock.step and queue.reset
  * after reformat. The d pair precedes h in deterministic key order.
  */
-function event(kind: Exclude<QueueKind, "tlm" | "diag" | "alm">) {
+function event(kind: Exclude<QueueKind, StoredKind | "tlm" | "diag" | "alm">) {
+  if (typeof kind === "object") {
+    const { from, to, recs, stuck, ring } = kind;
+    const detail = Buffer.concat([
+      Buffer.of(0x61, 0x64, stuck ? 0xa5 : 0xa4),
+      Buffer.from("\x62to"),
+      counter(to),
+      Buffer.from("\x64from"),
+      counter(from),
+      Buffer.from("\x64recs"),
+      counter(recs),
+      Buffer.from(`\x64ring\x61${ring}`),
+      ...(stuck ? [Buffer.from("\x65stuck"), counter(stuck)] : []),
+    ]);
+    return {
+      detail: detail.toString("hex"),
+      key: "6d71756575652e64726f70706564",
+      severity: 2,
+    };
+  }
   if (kind === "boot")
     return {
       detail:
@@ -77,6 +122,8 @@ function event(kind: Exclude<QueueKind, "tlm" | "diag" | "alm">) {
 /**
  * Reconstruct a fresh buffer from the immutable queue recipe. Omit history
  * for digest input and live copies. A device alarm uses its original sq as aid.
+ * Stored recipes reproduce T-stored-unencodable at fleetiq-platform@07acebad
+ * with the same empty array body and the selected header version and ring.
  */
 export function queueRecord(
   kind: QueueKind,
@@ -84,6 +131,17 @@ export function queueRecord(
   sq: number,
   history = false,
 ): Buffer {
+  if (isStored(kind)) {
+    const raw = Buffer.alloc(25);
+    raw[0] = kind.startsWith("stored") ? 1 : 2;
+    raw[1] = kind.endsWith("-t") ? 3 : 1;
+    raw.writeUInt32LE(b, 4);
+    raw.writeUInt32LE(sq, 8);
+    raw.writeBigUInt64LE(18500n, 12);
+    raw.writeUInt32LE(0xffffffff, 20);
+    raw[24] = 0x80;
+    return raw;
+  }
   const sequence = counter(sq);
   const header = (count: number) =>
     Buffer.concat([
@@ -119,4 +177,38 @@ export function queueRecord(
     Buffer.of(severity),
     Buffer.from("6373726363646576", "hex"),
   ]);
+}
+
+/**
+ * FMS §4.3.10 at dannypm/CANRover@cd8a610. The byte string contains
+ * the complete digest input. No outer history or publication clock.
+ */
+export function recoveryPayload(
+  ring: "e" | "t",
+  b: number,
+  sq: number,
+  raw: Buffer,
+  digest: string,
+  stored: boolean,
+) {
+  if (!/^[0-9a-f]{32}$/.test(digest)) throw new RangeError("invalid-digest");
+  if (raw.length > (stored ? 1024 : 1062))
+    throw new RangeError("recovery-size");
+  const size = counter(raw.length);
+  size[0] = size.readUInt8() | 0x40;
+  const payload = Buffer.concat([
+    Buffer.of(stored ? 0xa8 : 0xa7, 0x61, 0x62),
+    counter(b),
+    Buffer.from("626d74677265636f766572627076820100627371", "hex"),
+    counter(sq),
+    Buffer.from("\x63raw"),
+    size,
+    raw,
+    Buffer.from(`\x64ring\x61${ring}\x66digest\x50`),
+    Buffer.from(digest, "hex"),
+    stored ? Buffer.from("6673746f726564f5", "hex") : Buffer.alloc(0),
+  ]);
+  if (payload.length > (stored ? 1103 : 1133))
+    throw new RangeError("recovery-size");
+  return payload;
 }
