@@ -139,8 +139,14 @@ for (const version of ["3.1.1", "5.0"] as const) {
     const config = privateConfig(t);
     const wrong = Buffer.from(firstEntry);
     wrong[34] = wrong.readUInt8(34) ^ 1;
+
+    // E1 encodes its sequence in two bytes. Keep the ring, boot and digest.
+    const stale = Buffer.from(firstEntry);
+    assert.equal(stale.readUInt16BE(7), 1129);
+    stale.writeUInt16BE(1128, 7);
     const rejected = [
       receipt(wrong),
+      receipt(stale),
       receipt(otherEntry),
       Buffer.alloc(513),
       receipt(firstEntry, quarantine),
@@ -189,7 +195,7 @@ for (const version of ["3.1.1", "5.0"] as const) {
     await run(3, "pending", "accepted");
     await run(3, "pending", version === "5.0" ? "rejected" : "accepted");
     await run(3, "pending", "accepted");
-    assert.deepEqual(peer.acknowledgements, [1, 2, 3, 4, 5]);
+    assert.deepEqual(peer.acknowledgements, [1, 2, 3, 4, 5, 6]);
     assert.equal(config.state().pending.record, boot.publish_cbor_hex);
     await run(0, "accepted", "accepted");
     assert.equal(config.state().pending, null);

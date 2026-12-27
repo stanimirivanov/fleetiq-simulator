@@ -18,6 +18,24 @@ export type MqttTarget = {
   key: string;
 };
 
+const gatewayProfile = Object.freeze({
+  clientId: mqttClientId,
+  uplink: mqttUplink,
+  receipt: mqttReceipt,
+  keepAliveSeconds: 30,
+  maxIdleSeconds: 10,
+});
+const bootProfile = Object.freeze({
+  clientId: canRoverClientId,
+  uplink: canRoverEvent,
+  receipt: canRoverAck,
+  keepAliveSeconds: 180,
+  maxIdleSeconds: 120,
+});
+
+/** Each connection uses one fixed set of grants and timing limits. */
+type Profile = typeof gatewayProfile | typeof bootProfile;
+
 /** Encode a minimal Remaining Length within the unchanged 1 KiB total packet cap. */
 function packet(header: number, ...fields: Buffer[]) {
   const body = Buffer.concat(fields);
@@ -42,29 +60,29 @@ function requests(
   v5: boolean,
   payload: Buffer,
   packetId: number,
-  canRover: boolean,
+  profile: Profile,
 ) {
   const properties = Buffer.from(v5 ? [8, 0x21, 0, 1, 0x27, 0, 0, 4, 0] : []);
   const empty = Buffer.from(v5 ? [0] : []);
   return {
-    canRover,
+    profile,
     connect: packet(
       0x10,
       field("MQTT"),
-      Buffer.from([v5 ? 5 : 4, 2, 0, canRover ? 180 : 30]),
+      Buffer.from([v5 ? 5 : 4, 2, 0, profile.keepAliveSeconds]),
       properties,
-      field(canRover ? canRoverClientId : mqttClientId),
+      field(profile.clientId),
     ),
     subscribe: packet(
       0x82,
       Buffer.from([0, 1]),
       empty,
-      field(canRover ? canRoverAck : mqttReceipt),
+      field(profile.receipt),
       Buffer.from([v5 ? 9 : 1]),
     ),
     publish: packet(
       0x32,
-      field(canRover ? canRoverEvent : mqttUplink),
+      field(profile.uplink),
       Buffer.from([0, packetId]),
       empty,
       payload,
@@ -181,7 +199,7 @@ export async function exchangeMqtt(
     payload.length < 23
   )
     return { puback: "none", received: false };
-  return exchange(target, attempt, false);
+  return exchange(target, attempt, gatewayProfile);
 }
 
 /** Send only the commissioned boot record, in a clean session with a fresh ack grant. */
@@ -196,19 +214,19 @@ export async function exchangeCanRover(
     attempt.payload.toString("hex") !== canRoverBoot.record
   )
     return { puback: "none", received: false };
-  return exchange(target, attempt, true);
+  return exchange(target, attempt, bootProfile);
 }
 
 /** Keep TLS resources and framing common to both closed profiles. */
 async function exchange(
   target: MqttTarget,
   attempt: MqttAttempt,
-  canRover: boolean,
+  profile: Profile,
 ): Promise<MqttResult> {
   const result: MqttResult = { puback: "none", received: false };
   const { version, ca, cert, key, port } = target;
   const v5 = version === "5.0";
-  const send = requests(v5, attempt.payload, attempt.packetId, canRover);
+  const send = requests(v5, attempt.payload, attempt.packetId, profile);
   const program = Effect.gen(function* () {
     const { socket } = yield* Effect.acquireRelease(
       Effect.try(() => {
@@ -251,13 +269,14 @@ function converse(
   result: MqttResult,
 ) {
   const { signal, timeoutMs } = attempt;
+  const canRover = send.profile === bootProfile;
   return new Promise<MqttResult>((resolve) => {
     let finished = false;
     let step: "connect" | "subscribe" | "publish" = "connect";
     let pending = Buffer.alloc(0);
     const timer = setTimeout(finish, timeoutMs);
     let receiptTimer: ReturnType<typeof setTimeout> | undefined;
-    let flushed = false;
+    let receiptAckFlushed = false;
 
     /** Retire the epoch before resolving so late bytes cannot affect retries. */
     function finish() {
@@ -294,7 +313,7 @@ function converse(
       if (match) result.received = true;
       socket.write(packet(0x40, body.subarray(offset, offset + 2)), () => {
         if (!match) return;
-        flushed = true;
+        receiptAckFlushed = true;
         if (result.puback !== "none") finish();
       });
     }
@@ -308,7 +327,7 @@ function converse(
             body,
             v5,
             Math.max(send.subscribe.length, send.publish.length),
-            send.canRover ? 120 : 10,
+            send.profile.maxIdleSeconds,
           )
         )
           return finish();
@@ -323,18 +342,18 @@ function converse(
         step = "publish";
 
         // Neither unrelated deliveries nor PUBACK extend the 120 s receipt deadline.
-        if (send.canRover) {
+        if (canRover) {
           timer.refresh();
-          receiptTimer = setTimeout(finish, 120000);
+          receiptTimer = setTimeout(finish, bootProfile.maxIdleSeconds * 1000);
         }
         socket.write(send.publish);
       } else if (header === 0x40 && result.puback === "none") {
         result.puback = brokerAck(body, v5, attempt.packetId);
-        if (send.canRover) {
-          if (result.puback === "none" || flushed) return finish();
+        if (canRover) {
+          if (result.puback === "none" || receiptAckFlushed) return finish();
           clearTimeout(timer);
         } else if (result.puback !== "accepted") return finish();
-      } else if (send.canRover) {
+      } else if (canRover) {
         receiveBootReceipt(header, body);
       } else {
         const name = field(mqttReceipt);
@@ -380,13 +399,13 @@ function converse(
         while (
           !finished &&
           !socket.destroyed &&
-          (!result.received || (send.canRover && result.puback === "none")) &&
+          (!result.received || (canRover && result.puback === "none")) &&
           pending.length >= 2
         ) {
           if (pending.readUInt8(1) >= 128) {
             if (
               step !== "publish" ||
-              (!send.canRover && (!v5 || pending[0] !== 0x40))
+              (!canRover && (!v5 || pending[0] !== 0x40))
             )
               return finish();
             if (pending.length < 3) return;

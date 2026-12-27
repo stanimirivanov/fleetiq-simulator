@@ -1081,11 +1081,12 @@ export async function runTcp(
   ) => void = () => {},
 ): Promise<number> {
   const [, flag, path] = args;
-  const mqtt = args[0] === "mqtt" || args[0] === "canrover-boot";
+  const requiresBrokerPermission =
+    args[0] === "mqtt" || args[0] === "canrover-boot";
   if (
     flag !== "--config" ||
     !path ||
-    (mqtt
+    (requiresBrokerPermission
       ? args.length !== 5 || args[3] !== "--allow-test-target"
       : args.length !== 3)
   ) {
@@ -1132,7 +1133,7 @@ export async function runTcp(
         input.close();
       }
     }
-    if (mqtt) {
+    if (args[0] === "mqtt") {
       const config = selectMqtt(path, args[4]);
       const input = openPlaybackRoot(path, config);
       try {
