@@ -18,7 +18,7 @@ const vectors = checked(
   "receipt-v1-vectors",
   "42e8eb66623b4d65c258371a09e95767adf875b35a938085dd14c299fa70bdcd",
 );
-checked(
+export const stored = checked(
   "stored-recovery-v1-vector",
   "3d48bd351b078dc50728ce25bcd9a4ffa9cf65475d34301d36844a9e92d502a6",
 );

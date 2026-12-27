@@ -6,7 +6,7 @@ import {
   canRoverBoot,
   canRoverReceipts,
 } from "../../src/wire/canrover.ts";
-import { queueRecord } from "../../src/wire/canrover-queue.ts";
+import { queueRecord, recoveryPayload } from "../../src/wire/canrover-queue.ts";
 import {
   ackTopic,
   boot,
@@ -17,6 +17,7 @@ import {
   quarantine,
   queueVectors,
   receipt,
+  stored,
 } from "../support/wire/canrover.ts";
 
 test("CANRover E1-boot matches the pinned publication and stable digest in the mixed receipt", () => {
@@ -213,5 +214,82 @@ test("synthetic event details and history flags survive preferred CBOR counter b
   for (const n of [-1, 0.5, 2 ** 32]) {
     assert.throws(() => queueRecord("tlm", n, 0), /invalid-counter/);
     assert.throws(() => queueRecord("alm", 0, n), /invalid-counter/);
+  }
+});
+
+test("recovery envelopes preserve the exact stable or stored digest input and enforce both size limits", () => {
+  const raw = queueRecord("stored-t", 411, 16952);
+  assert.equal(raw.toString("hex"), stored.digest_input_hex);
+  assert.equal(
+    recoveryPayload(
+      "t",
+      411,
+      16952,
+      raw,
+      stored.receipt_digest_hex,
+      true,
+    ).toString("hex"),
+    stored.recovery.recovery_cbor_hex,
+  );
+  assert.equal(
+    queueRecord("opaque-e", 411, 16952).subarray(0, 2).toString("hex"),
+    "0201",
+  );
+  const t1 = queueVectors.find(
+    (row: { name: string }) => row.name === "T3-no-clock",
+  );
+  const normal = recoveryPayload(
+    "t",
+    411,
+    16950,
+    Buffer.from(t1.digest_input_hex, "hex"),
+    t1.receipt_digest_hex,
+    false,
+  );
+  // Normal T1-T3 example, fleetiq-platform@07acebad contracts/mqtt/canrover/v1/VERIFY.md.
+  assert.equal(
+    createHash("sha256").update(normal).digest("hex"),
+    "03788d4c1719f777011b3ce5ca961f591b82eb3a4aedf85421d5d685721ff122",
+  );
+
+  // Draft ADR-0024 gives 1062 and 1024 raw bytes with maximum-width identities.
+  for (const [isStored, size, maximum] of [
+    [false, 1062, 1133],
+    [true, 1024, 1103],
+  ] as const) {
+    const wrap = (length: number) => {
+      const bytes = Buffer.alloc(length);
+      const digest = createHash("sha256")
+        .update(bytes)
+        .digest("hex")
+        .slice(0, 32);
+      return recoveryPayload(
+        "t",
+        0xffffffff,
+        0xffffffff,
+        bytes,
+        digest,
+        isStored,
+      );
+    };
+    assert.equal(wrap(size).length, maximum);
+    assert.throws(() => wrap(size + 1), /recovery-size/);
+    assert.throws(
+      () => recoveryPayload("t", 0, 0, raw, "ab", isStored),
+      /invalid-digest/,
+    );
+  }
+});
+
+test("stored recovery headers reject non-u32 counters with the fixed wire category", () => {
+  for (const n of [-1, 0.5, 2 ** 32, Number.NaN]) {
+    assert.throws(
+      () => queueRecord("stored-e", n, 0),
+      /^RangeError: invalid-counter$/,
+    );
+    assert.throws(
+      () => queueRecord("opaque-t", 0, n),
+      /^RangeError: invalid-counter$/,
+    );
   }
 });
