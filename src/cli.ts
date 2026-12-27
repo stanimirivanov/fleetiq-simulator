@@ -725,7 +725,43 @@ function selectRun(value: unknown) {
   throw new InputError("invalid-run-config");
 }
 
-/** The sole MQTT trust profile is the pinned synthetic gateway at a test broker on loopback. */
+const mqttTargetProperties = {
+  version: { enum: ["3.1.1", "5.0"] },
+  port: { type: "integer", minimum: 1, maximum: 65535 },
+  ca: { type: "string", minLength: 1 },
+  cert: { type: "string", minLength: 1 },
+  key: { type: "string", minLength: 1 },
+} satisfies Record<keyof import("./transport/mqtt.ts").MqttTarget, object>;
+
+/** One fixed CANRover record, with no configurable identity or destination topic. */
+type CanRoverConfig = import("./transport/mqtt.ts").MqttTarget & {
+  action: "publish" | "resume";
+};
+
+let canRoverValidator:
+  | ((value: unknown) => value is CanRoverConfig)
+  | undefined;
+
+/** Require a separately approved IPv4 loopback endpoint before opening any spool or socket. */
+function selectCanRover(path: string, permission: string | undefined) {
+  const value = readInput(path, "spool");
+  canRoverValidator ??= new Ajv2020({
+    ownProperties: true,
+  }).compile<CanRoverConfig>({
+    type: "object",
+    additionalProperties: false,
+    required: ["action", "version", "port", "ca", "cert", "key"],
+    properties: {
+      action: { enum: ["publish", "resume"] },
+      ...mqttTargetProperties,
+    } satisfies Record<keyof CanRoverConfig, object>,
+  });
+  if (!canRoverValidator(value) || permission !== `127.0.0.1:${value.port}`)
+    throw new InputError("invalid-run-config");
+  return value;
+}
+
+/** The provisional MQTT gateway binds a private epoch to the approved loopback broker. */
 type MqttConfig = import("./transport/mqtt.ts").MqttTarget & {
   action: "init" | "publish" | "resume";
   epoch: string;
@@ -743,11 +779,7 @@ function selectMqtt(path: string, permission: string | undefined) {
     required: ["action", "version", "port", "ca", "cert", "key", "epoch"],
     properties: {
       action: { enum: ["init", "publish", "resume"] },
-      version: { enum: ["3.1.1", "5.0"] },
-      port: { type: "integer", minimum: 1, maximum: 65535 },
-      ca: { type: "string", minLength: 1 },
-      cert: { type: "string", minLength: 1 },
-      key: { type: "string", minLength: 1 },
+      ...mqttTargetProperties,
       epoch: { type: "string", pattern: "^[0-9a-f]{16}$", maxLength: 16 },
       count: { type: "integer", minimum: -2147483648, maximum: 2147483647 },
     } satisfies Record<keyof MqttConfig, object>,
@@ -783,7 +815,7 @@ function digest(value: unknown): string {
 /** Pins and verifies one private input directory so later sibling reads cannot follow a replaced parent. */
 function openPlaybackRoot(
   path: string,
-  config: PlaybackRunConfig | FleetRunConfig | MqttConfig,
+  config: PlaybackRunConfig | FleetRunConfig | MqttConfig | CanRoverConfig,
 ) {
   const fd = fileOperation(
     () =>
@@ -1042,13 +1074,19 @@ export async function runTcp(
   observeMqtt: (
     result: Awaited<ReturnType<typeof import("./session/mqtt.ts").runMqtt>>,
   ) => void = () => {},
+  observeBoot: (
+    result: Awaited<
+      ReturnType<typeof import("./session/canrover.ts").runCanRover>
+    >,
+  ) => void = () => {},
 ): Promise<number> {
   const [, flag, path] = args;
-  const mqtt = args[0] === "mqtt";
+  const requiresBrokerPermission =
+    args[0] === "mqtt" || args[0] === "canrover-boot";
   if (
     flag !== "--config" ||
     !path ||
-    (mqtt
+    (requiresBrokerPermission
       ? args.length !== 5 || args[3] !== "--allow-test-target"
       : args.length !== 3)
   ) {
@@ -1056,7 +1094,46 @@ export async function runTcp(
     return 2;
   }
   try {
-    if (mqtt) {
+    if (args[0] === "canrover-boot") {
+      const config = selectCanRover(path, args[4]);
+      const input = openPlaybackRoot(path, config);
+      try {
+        const { runCanRover } = await import("./session/canrover.ts");
+        const { MqttStore } = await import("./storage/mqtt.ts");
+        const { exchangeCanRover } = await import("./transport/mqtt.ts");
+        const { canRoverClientId, canRoverEvent, canRoverAck } = await import(
+          "./wire/canrover.ts"
+        );
+        const { version, port, ca, cert, key, action } = config;
+        const store = new MqttStore(resolve(input.root, "private-canrover"));
+        try {
+          const result = await runCanRover({
+            store,
+            action,
+            signal,
+            binding: digest([
+              canRoverClientId,
+              canRoverEvent,
+              canRoverAck,
+              version,
+              port,
+              ca,
+              cert,
+              key,
+            ]),
+            exchange: (attempt) => exchangeCanRover(config, attempt),
+          });
+          observeBoot(result);
+          if (result.status === "cancelled") return 130;
+          return result.status === "accepted" ? 0 : 3;
+        } finally {
+          store.close();
+        }
+      } finally {
+        input.close();
+      }
+    }
+    if (args[0] === "mqtt") {
       const config = selectMqtt(path, args[4]);
       const input = openPlaybackRoot(path, config);
       try {
@@ -1232,6 +1309,7 @@ if (
     args[0] === "command-fixture" ||
     args[0] === "run" ||
     args[0] === "mqtt" ||
+    args[0] === "canrover-boot" ||
     args[0] === "resume" ||
     args[0] === "fault" ||
     args[0] === "fleet" ||
@@ -1255,6 +1333,7 @@ if (
             `${JSON.stringify({ status: receipt.status, packets: receipt.packets, acknowledged: receipt.acknowledged, denied: receipt.denied, disconnected: receipt.disconnected })}\n`,
           ),
         (receipt) => process.stdout.write(`${JSON.stringify(receipt)}\n`),
+        (result) => process.stdout.write(`${JSON.stringify(result)}\n`),
         (result) => process.stdout.write(`${JSON.stringify(result)}\n`),
       );
     } finally {

@@ -7,6 +7,8 @@ The simulator validates a versioned Codec 8 or Codec 8 Extended record offline o
 authorized local TCP listener using a private device identity file.
 The [provisional MQTT gateway](docs/mqtt.md) publishes synthetic counts to an
 explicitly permitted mutual-TLS test broker and retains unconfirmed events across restart.
+The separate [CANRover boot drill](docs/canrover-boot.md) sends one pinned
+synthetic event and resumes it until an application receipt transfers custody.
 
 Linux is the supported runtime. Use the Node and pnpm pins in
 [package.json](package.json) and the scanner release defined in

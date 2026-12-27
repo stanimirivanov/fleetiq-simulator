@@ -7,7 +7,7 @@ import {
 } from "../wire/mqtt.ts";
 import { type CheckpointStore, SpoolError } from "./spool.ts";
 
-/** One clean connection, including subscription and response, has a single deadline. */
+/** The gateway bounds the whole clean connection by timeoutMs. CANRover times receipt and PUBACK separately. */
 export type MqttAttempt = {
   packetId: number;
   payload: Buffer;
