@@ -280,3 +280,16 @@ test("recovery envelopes preserve the exact stable or stored digest input and en
     );
   }
 });
+
+test("stored recovery headers reject non-u32 counters with the fixed wire category", () => {
+  for (const n of [-1, 0.5, 2 ** 32, Number.NaN]) {
+    assert.throws(
+      () => queueRecord("stored-e", n, 0),
+      /^RangeError: invalid-counter$/,
+    );
+    assert.throws(
+      () => queueRecord("opaque-t", 0, n),
+      /^RangeError: invalid-counter$/,
+    );
+  }
+});

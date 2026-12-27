@@ -112,9 +112,24 @@ const validLegacy = validator(true);
 function feasible(range: DropRange, next: number) {
   return (
     range.to < next &&
+    (range.from === range.to || range.recs >= 2) &&
     range.recs <= range.to - range.from + 1 &&
     range.stuck <= range.recs
   );
+}
+
+/** Only missing positions can contribute to an open range, including its two endpoints. */
+function checkLoss(log: Log, loss: DropRange) {
+  if (!feasible(loss, log.next)) throw new SpoolError("spool-invalid");
+  const first = firstRetainedSequence(log);
+  let available = loss.to - loss.from + 1;
+  for (let sq = Math.max(first, loss.from); sq <= loss.to; sq++) {
+    if (log.rows[sq - first]?.[1] === null) continue;
+    if (sq === loss.from || sq === loss.to)
+      throw new SpoolError("spool-invalid");
+    available--;
+  }
+  if (loss.recs > available) throw new SpoolError("spool-invalid");
 }
 
 /** Entries form a contiguous suffix. An empty log starts at the next allocation. */
@@ -149,23 +164,31 @@ function restore(body: string | undefined) {
     throw new SpoolError("spool-invalid");
   for (const ring of ["e", "t"] as const) {
     const log = value[ring];
-    if (log.drop && !feasible(log.drop, log.next))
-      throw new SpoolError("spool-invalid");
+    if (log.rows.length > log.next) throw new SpoolError("spool-invalid");
+    if (log.drop) checkLoss(log, log.drop);
     if (log.report !== undefined) {
       const row =
         value.e.rows[log.report - firstRetainedSequence(value.e)]?.[1];
-      if (
-        !row ||
-        typeof row !== "object" ||
-        row.ring !== ring ||
-        !feasible(row, log.next)
-      )
+      if (!row || typeof row !== "object" || row.ring !== ring)
         throw new SpoolError("spool-invalid");
+      checkLoss(log, row);
+      if (log.drop) {
+        const endpoints = [row.from, row.to];
+        if (
+          endpoints.includes(log.drop.from) ||
+          endpoints.includes(log.drop.to)
+        )
+          throw new SpoolError("spool-invalid");
+        checkLoss(log, combine(log.drop, row));
+      }
     }
-    if (log.rows.length > log.next) throw new SpoolError("spool-invalid");
     let prior: number | undefined;
     for (const [b, kind] of log.rows) {
       if (b > value.b || (prior !== undefined && b < prior))
+        throw new SpoolError("spool-invalid");
+
+      // A replay can refer to an older T epoch. Validate the counts independently.
+      if (kind && typeof kind === "object" && !feasible(kind, 2 ** 32))
         throw new SpoolError("spool-invalid");
 
       // Only a journaled prefix can leave E starting mid-boot.

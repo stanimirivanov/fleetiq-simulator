@@ -11,7 +11,7 @@ export class Window {
   update(next: number, limit: number) {
     this.nextSend = Math.max(this.nextSend, this.oldest);
     while (this.confirmed.has(this.nextSend)) this.nextSend++;
-    let count = next - this.nextSend;
+    let count = next - this.nextSend + this.held.size;
     for (const sq of this.confirmed) if (sq >= this.nextSend) count--;
     if (count > limit) this.backlog = true;
     if (count === 0) this.backlog = false;
@@ -31,6 +31,9 @@ export class Window {
   >();
   readonly confirmed = new Set<number>();
   readonly stuck = new Map<number, number>();
+
+  // Traversal can pass an unsent record while its first recovery awaits a slot.
+  readonly held = new Set<number>();
 
   /** A terminal receipt qualifies only sends that were already waiting at transmission. */
   progress(ordinal: number, nowMs: number) {
@@ -64,6 +67,13 @@ export class Window {
       : Infinity;
   }
 
+  /** The disconnect at the first elapsed deadline counts at most once per oldest hole. */
+  qualifyTimeout(deadlineMs: number) {
+    const oldest = this.pending.get(this.oldest);
+    if (oldest?.progress && this.ordinaryDeadline() <= deadlineMs)
+      oldest.timeouts++;
+  }
+
   /** New connections rewind the queued cursor. Hourly repeats reuse an earlier position. */
   candidate(nowMs: number) {
     for (const [sq, due] of this.stuck)
@@ -71,8 +81,12 @@ export class Window {
     return this.nextSend;
   }
 
-  /** A budget hold and a send both allow later traffic without moving oldest. */
-  advance(sq: number, next: number, limit: number) {
+  /** Track budget holds separately so only a real transmission can drain the backlog. */
+  advance(sq: number, next: number, limit: number, deferredUntil?: number) {
+    if (deferredUntil !== undefined) {
+      this.stuck.set(sq, deferredUntil);
+      if (sq === this.nextSend) this.held.add(sq);
+    } else this.held.delete(sq);
     if (sq === this.nextSend) this.nextSend++;
     this.update(next, limit);
   }
@@ -92,6 +106,7 @@ export class Window {
 
   /** Only a receipt or a simulated physical loss can release a position. */
   retire(sq: number) {
+    this.held.delete(sq);
     this.stuck.delete(sq);
     this.pending.delete(sq);
     this.confirmed.add(sq);

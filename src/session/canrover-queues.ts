@@ -291,16 +291,7 @@ export class CanRoverQueues {
       for (const ring of order)
         this.#windows[ring].expireRecoveries(Math.min(ms, deadline));
       if (ms >= deadline) {
-        for (const ring of order) {
-          const window = this.#windows[ring];
-          const oldest = window.pending.get(window.oldest);
-          if (
-            oldest &&
-            window.ordinaryDeadline() <= deadline &&
-            oldest.progress
-          )
-            oldest.timeouts++;
-        }
+        for (const ring of order) this.#windows[ring].qualifyTimeout(deadline);
         this.#nowMs = deadline;
         this.disconnect(this.#connection);
       }
@@ -333,6 +324,7 @@ export class CanRoverQueues {
     for (const ring of order) {
       const window = this.#windows[ring];
       for (const sent of window.pending.values()) delete sent.sentAtMs;
+      window.held.clear();
       window.nextSend = window.oldest;
       window.backlog = false;
       window.update(this.#state[ring].next, this.#limit);
@@ -357,7 +349,7 @@ export class CanRoverQueues {
     this.#check();
     const { pending, oldest, confirmed, nextSend, backlog, stuck } =
       this.#windows[ring];
-    const queued = [];
+    const queued = [...this.#windows[ring].held];
     for (let i = nextSend; i < this.#state[ring].next; i++)
       if (!confirmed.has(i)) queued.push(i);
     const drop = openRange(this.#state[ring], this.#state.e);
@@ -402,19 +394,7 @@ export class CanRoverQueues {
         if (sent.sentAtMs !== undefined)
           for (const ring of order)
             this.#windows[ring].progress(sent.ordinal, this.#nowMs);
-        if (entry.ring === "e") {
-          const events = this.#state.e;
-          const row = events.rows[entry.sq - firstRetainedSequence(events)];
-          if (row?.[1] && typeof row[1] === "object") {
-            const report = row[1];
-            const accepted = entry.outcome === "accepted";
-            releaseReport(this.#state, entry.sq, report, accepted);
-            if (!accepted)
-              this.#reportAfter[report.ring] = this.#nowMs + 900000;
-            this.#bytes.e -= queueRecord(report, row[0], entry.sq).length;
-            row[1] = null;
-          }
-        }
+        if (entry.ring === "e") this.#settleReport(entry);
         window.update(this.#state[entry.ring].next, this.#limit);
         return true;
       }) ?? [];
@@ -422,8 +402,23 @@ export class CanRoverQueues {
     return transferred;
   }
 
-  /** A repeat refreshes the same identity in the device-wide rolling day. */
-  #deferUntil(key: string) {
+  /** A replay can outlive its ownership of the range. Keep the recipe until E journals it. */
+  #settleReport({ sq, outcome }: CanRoverReceipt) {
+    const events = this.#state.e;
+    const report = events.rows[sq - firstRetainedSequence(events)]?.[1];
+    if (
+      !report ||
+      typeof report !== "object" ||
+      this.#state[report.ring].report !== sq
+    )
+      return;
+    releaseReport(this.#state, sq, report, outcome === "accepted");
+    if (outcome === "quarantined")
+      this.#reportAfter[report.ring] = this.#nowMs + 900000;
+  }
+
+  /** Reserve or refresh one device-wide identity, returning the next eligible ms only if full. */
+  #reserveRecovery(key: string) {
     for (const [id, expiry] of this.#recoveries)
       if (expiry <= this.#nowMs) this.#recoveries.delete(id);
     if (!this.#recoveries.has(key) && this.#recoveries.size >= 10)
@@ -452,10 +447,9 @@ export class CanRoverQueues {
         const stored = isStored(kind);
         const recovery = stored || timeouts >= 5;
         if (recovery) {
-          const due = this.#deferUntil(`${ring}/${b}/${sq}`);
+          const due = this.#reserveRecovery(`${ring}/${b}/${sq}`);
           if (due !== undefined) {
-            window.stuck.set(sq, due);
-            window.advance(sq, log.next, this.#limit);
+            window.advance(sq, log.next, this.#limit, due);
             this.#queueReports();
             continue;
           }

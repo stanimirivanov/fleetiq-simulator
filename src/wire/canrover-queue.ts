@@ -34,10 +34,15 @@ export type QueueKind =
   | "reset-t"
   | "reset-e";
 
-/** Encode only the preferred CBOR widths of the device counters. */
-function counter(value: number) {
+/** Reject non-integral and out-of-epoch values before any Buffer coercion. */
+function checkCounter(value: number) {
   if (!Number.isInteger(value) || value < 0 || value > 0xffffffff)
     throw new RangeError("invalid-counter");
+}
+
+/** Encode only the preferred CBOR widths of the device counters. */
+function counter(value: number) {
+  checkCounter(value);
   if (value < 24) return Buffer.of(value);
   const width = value < 256 ? 1 : value < 65536 ? 2 : 4;
   const bytes = Buffer.alloc(1 + width);
@@ -132,6 +137,8 @@ export function queueRecord(
   history = false,
 ): Buffer {
   if (isStored(kind)) {
+    checkCounter(b);
+    checkCounter(sq);
     const raw = Buffer.alloc(25);
     raw[0] = kind.startsWith("stored") ? 1 : 2;
     raw[1] = kind.endsWith("-t") ? 3 : 1;

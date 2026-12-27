@@ -394,6 +394,7 @@ test("failed writes reserve permanent gaps, drain before reporting and retain lo
   assert.ok(!fresh.status("t").unsent.includes(16955));
   const next = grant(fresh);
   assert.equal(hop(fresh, next).sq, 0);
+  assert.deepEqual(hop(fresh, next).payload, e.payload);
   assert.deepEqual(hop(fresh, next).payload, first.payload);
   assert.equal(deliver(fresh, next, ack(first)).length, 1);
   assert.deepEqual(fresh.status("t").drop, {
@@ -515,4 +516,140 @@ test("quarantine alone qualifies E, then a late normal receipt cancels all retri
   assert.equal(sender.send(), undefined);
   assert.equal(sender.status("e").reason, undefined);
   assert.equal(sender.status("e").drop, undefined);
+});
+
+test("a budget hold retains T backlog and live copies until the held original is sent or explicitly skipped", () => {
+  const sender = new CanRoverQueues({ store: memory(), sha256, start });
+  const c = grant(sender);
+  deliver(sender, c, ack(hop(sender, c)));
+  for (let i = 0; i < 11; i++) sender.captureUnencodable("t");
+  sender.failWrite("t");
+  for (let i = 0; i < 10; i++) assert.equal(hop(sender, c).topic, recover);
+  assert.equal(sender.send(), undefined);
+  assert.deepEqual(sender.status("t").unsent, [16960]);
+  assert.equal(sender.status("t").backlog, true);
+  assert.deepEqual(sender.status("e").unsent, []);
+  const [copy] = sender.capture(["tlm"]);
+  assert.equal(copy?.qos, 0);
+  assert.equal(copy?.sq, 16962);
+  assert.ok(hop(sender, c).topic.endsWith("/tlm/hist"));
+  assert.deepEqual(sender.status("t").unsent, [16960]);
+  assert.equal(sender.skipStuck("t", 16960), true);
+  assert.equal(sender.status("t").backlog, false);
+  assert.ok(hop(sender, c).payload.includes("queue.dropped"));
+});
+
+test("an incidental capture cannot erase a report behind an older E hole or let its replay settle newer losses", () => {
+  for (const outcome of ["accepted", "quarantined"]) {
+    const store = memory();
+    const sender = new CanRoverQueues({ store, sha256, start });
+    const c = grant(sender);
+    hop(sender, c);
+    sender.failWrite("t");
+    const report = hop(sender, c);
+    assert.equal(deliver(sender, c, ack(report, outcome)).length, 1);
+    sender.capture(["evt"]);
+    sender.failWrite("t");
+    const fresh = new CanRoverQueues({
+      store,
+      sha256,
+      start: "reboot",
+      inflight: 6,
+    });
+    const next = grant(fresh);
+    assert.equal(hop(fresh, next).sq, 0);
+    const old = hop(fresh, next);
+    assert.deepEqual(old.payload, report.payload);
+    const before = fresh.status("t").drop;
+    assert.equal(before?.recs, outcome === "accepted" ? 1 : 2);
+    assert.equal(deliver(fresh, next, ack(old, outcome)).length, 1);
+    assert.deepEqual(fresh.status("t").drop, before);
+  }
+});
+
+test("reboot rejects double-counted gaps, intact loss endpoints and malformed historical reports", () => {
+  const store = memory();
+  const loss = { from: 0, to: 0, recs: 1, stuck: 1 };
+  const report = { ring: "t", ...loss };
+  const e = {
+    next: 2,
+    rows: [
+      [411, "boot"],
+      [411, report],
+    ],
+  };
+  const t = { next: 1, rows: [[411, null]] };
+  for (const bad of [
+    { e, t: { ...t, report: 1, drop: loss } },
+    { e, t: { ...t, rows: [[411, "diag"]], drop: loss } },
+    { e, t: { ...t, rows: [[411, "diag"]], report: 1 } },
+    {
+      e: {
+        ...e,
+        rows: [
+          [411, "boot"],
+          [411, { ...report, stuck: 2 }],
+        ],
+      },
+      t,
+    },
+    {
+      e: {
+        ...e,
+        rows: [
+          [411, "boot"],
+          [411, { ...report, from: 1 }],
+        ],
+      },
+      t,
+    },
+  ]) {
+    const body = JSON.stringify({
+      version: "canrover-queues-v2",
+      b: 411,
+      ...bad,
+    });
+    store.write(body);
+    assert.throws(
+      () => new CanRoverQueues({ store, sha256, start: "reboot" }),
+      /spool-invalid/,
+    );
+    assert.equal(store.read(), body);
+  }
+});
+
+test("quarantine of a replay from a reset T epoch never delays the first new loss report", () => {
+  const store = memory();
+  const sender = new CanRoverQueues({ store, sha256, start });
+  const c = grant(sender);
+  deliver(sender, c, ack(hop(sender, c)));
+  sender.advanceTo(5000);
+  sender.failWrite("t");
+  const old = hop(sender, c);
+  const fresh = new CanRoverQueues({
+    store,
+    sha256,
+    start: "reboot",
+    reset: "t",
+  });
+  const next = grant(fresh);
+  assert.deepEqual(hop(fresh, next).payload, old.payload);
+  assert.equal(deliver(fresh, next, ack(old, "quarantined")).length, 1);
+  for (const kind of ["device.boot", "queue.reset"]) {
+    const event = hop(fresh, next);
+    assert.ok(event.payload.includes(kind));
+    assert.equal(deliver(fresh, next, ack(event)).length, 1);
+  }
+  fresh.failWrite("t");
+  const report = hop(fresh, next);
+  assert.ok(report.payload.includes("queue.dropped"));
+  assert.equal(report.b, 412);
+  assert.deepEqual(fresh.status("t").drop, {
+    from: 0,
+    to: 0,
+    recs: 1,
+    stuck: 0,
+  });
+  assert.equal(deliver(fresh, next, ack(report)).length, 1);
+  assert.equal(fresh.status("t").drop, undefined);
 });

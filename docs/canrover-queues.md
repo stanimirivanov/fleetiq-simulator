@@ -58,12 +58,13 @@ The [session traces](../tests/session/canrover-queues.test.ts) show the calls.
    A reconnect can put the same sequence in both sets. A late matching
    receipt can then cancel its replay. The oldest hole holds the cursor.
    Every 5 s for E and 60 s for T, the sender journals only the contiguous
-   confirmed prefix. Reboot replays all remaining rows.
+   confirmed or explicitly lost prefix. Reboot replays all remaining rows.
 
 ## Check the live-copy boundary
 
 Backlog begins above the shared MQTT slot limit (default four) in unsent
-records **per ring**. It ends on the last queued send. During T backlog,
+records **per ring**. It ends on the last queued send. A recovery held
+before transmission remains unsent, even when later records can pass it. During T backlog,
 `capture` returns the immediate QoS 0 copies of new telemetry after the
 grant. They never use slots, start timers or change receipt eligibility.
 
@@ -117,7 +118,9 @@ subset is omitted on the wire. An accepted report closes only its frozen
 losses. Further losses remain open. Quarantine releases that event alone
 and schedules a fresh sequence after 900 s or on the next grant, whichever
 comes first. A report lost with E leaves the covered T range open.
-A quarantine of ordinary data never increments either loss count.
+An unjournaled report replays after reboot like other E records. Once its
+range has moved to a new report, an old receipt cannot close that range.
+Quarantine of ordinary data never increments either loss count.
 
 ## Limits and rollback
 
