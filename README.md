@@ -9,6 +9,8 @@ The [provisional MQTT gateway](docs/mqtt.md) publishes synthetic counts to an
 explicitly permitted mutual-TLS test broker and retains unconfirmed events across restart.
 The separate [CANRover boot drill](docs/canrover-boot.md) sends one pinned
 synthetic event and resumes it until an application receipt transfers custody.
+The [offline CANRover queue model](docs/canrover-queues.md) exercises
+independent telemetry and event replay with a controllable clock.
 
 Linux is the supported runtime. Use the Node and pnpm pins in
 [package.json](package.json) and the scanner release defined in

@@ -25,6 +25,7 @@ export const groups = [
     sources: [
       "src/wire/mqtt.ts",
       "src/wire/canrover.ts",
+      "src/wire/canrover-queue.ts",
       "src/wire/codec8.ts",
       "src/wire/codec8e.ts",
       "src/wire/codec16.ts",
@@ -64,6 +65,7 @@ export const groups = [
       "tests/transport/tcp-deadlines.test.ts",
       "tests/session/mqtt.test.ts",
       "tests/session/canrover.test.ts",
+      "tests/session/canrover-queues.test.ts",
       "tests/session/bounds.test.ts",
       "tests/session/pacing.test.ts",
       "tests/transport/compose-dns.test.ts",
@@ -78,6 +80,8 @@ export const groups = [
     sources: [
       "src/session/mqtt.ts",
       "src/session/canrover.ts",
+      "src/session/canrover-queues.ts",
+      "src/session/canrover-journal.ts",
       "src/session/state.ts",
       "src/session/pacing.ts",
       "src/session/command.ts",
@@ -100,7 +104,11 @@ export const groups = [
   },
   {
     name: "storage",
-    tests: ["tests/storage/mqtt.test.ts", "tests/storage/spool.test.ts"],
+    tests: [
+      "tests/storage/canrover-queues.test.ts",
+      "tests/storage/mqtt.test.ts",
+      "tests/storage/spool.test.ts",
+    ],
     sources: ["src/storage/mqtt.ts", "src/storage/spool.ts"],
     lines: 90,
     branches: 85,

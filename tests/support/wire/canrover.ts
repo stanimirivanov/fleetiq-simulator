@@ -43,3 +43,11 @@ export const quarantine = Buffer.concat([
   otherEntry.subarray(9, 21),
   firstEntry.subarray(-17),
 ]);
+
+export const diagnostics = vectors.records.find(
+  (row: { name: string }) => row.name === "T5-diagnostics",
+);
+
+export const queueVectors = vectors.records.filter((row: { name: string }) =>
+  ["E1-boot", "E2-alarm", "T3-no-clock", "T5-diagnostics"].includes(row.name),
+);
