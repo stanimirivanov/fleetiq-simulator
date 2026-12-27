@@ -4,6 +4,7 @@ import {
   canRoverPrefix,
   canRoverReceipts,
 } from "../wire/canrover.ts";
+import type { QualificationKind } from "../wire/canrover-qualification.ts";
 import {
   isStored,
   type QueueKind,
@@ -39,13 +40,25 @@ type Options = {
 
 const order = ["e", "t"] as const;
 
+/** Only raw telemetry gets live copies on backlog. */
+function telemetry(kind: QueueKind) {
+  return kind === "tlm" || kind === "battery" || kind === "change";
+}
+
 /** Build an owned publication for the synthetic device. Only queued sends get MQTT slots. */
-function publication(kind: QueueKind, b: number, sq: number, history: boolean) {
-  const suffix =
-    kind === "tlm"
-      ? history
-        ? "tlm/hist"
-        : "tlm/live"
+function publication(
+  kind: QueueKind,
+  b: number,
+  sq: number,
+  history: boolean,
+  tp?: number,
+) {
+  const suffix = telemetry(kind)
+    ? history
+      ? "tlm/hist"
+      : "tlm/live"
+    : kind === "clear"
+      ? "alm"
       : kind === "diag" || kind === "alm"
         ? kind
         : "evt";
@@ -56,7 +69,7 @@ function publication(kind: QueueKind, b: number, sq: number, history: boolean) {
     topic: canRoverPrefix + suffix,
     retain: false,
     ...(history ? { h: true } : {}),
-    payload: queueRecord(kind, b, sq, history),
+    payload: queueRecord(kind, b, sq, history, tp),
   };
 }
 
@@ -119,7 +132,7 @@ export class CanRoverQueues {
   }
 
   /** Commit the complete capture before any publication. */
-  #append(kinds: readonly QueueKind[]) {
+  #append(kinds: readonly QueueKind[], tp?: number) {
     const planned = reservation(this.#state, this.#bytes, kinds);
     const live = [];
     for (const kind of kinds) {
@@ -129,9 +142,9 @@ export class CanRoverQueues {
       log.next++;
       const window = this.#windows[ring];
       window.update(log.next, this.#limit);
-      if (kind === "tlm" && this.#granted && window.backlog) {
+      if (telemetry(kind) && this.#granted && window.backlog) {
         live.push({
-          ...publication(kind, this.#state.b, log.next - 1, false),
+          ...publication(kind, this.#state.b, log.next - 1, false, tp),
           qos: 0,
         });
       }
@@ -142,14 +155,23 @@ export class CanRoverQueues {
   }
 
   /** Queue simultaneous captures in input order. Offline captures have no live copy. */
-  capture(kinds: readonly ("evt" | "alm" | "diag" | "tlm")[]) {
+  capture(
+    kinds: readonly ("evt" | "alm" | "diag" | "tlm" | QualificationKind)[],
+    tp?: number,
+  ) {
     this.#check();
     if (!Array.isArray(kinds) || kinds.length > 138000)
       throw new SpoolError("spool-invalid");
     const captured = [...kinds];
-    if (captured.some((kind) => !["evt", "alm", "diag", "tlm"].includes(kind)))
+    const allowed = ["evt", "alm", "diag", "tlm"];
+    if (this.#state.version === "canrover-qualification-v1")
+      allowed.push("anchor", "clear", "change", "battery");
+    if (
+      captured.some((kind) => !allowed.includes(kind)) ||
+      (tp !== undefined && (!Number.isSafeInteger(tp) || tp < 0))
+    )
       throw new SpoolError("spool-invalid");
-    return this.#append(captured);
+    return this.#append(captured, tp);
   }
 
   /** Capture the pinned invalid body under a header readable by this simulated device. */
@@ -351,6 +373,18 @@ export class CanRoverQueues {
     }
   }
 
+  /** FMS status includes both edges even while a loss is still open. */
+  position(ring: Ring) {
+    this.#check();
+    const log = this.#state[ring];
+    const range = openRange(log, this.#state.e);
+    return [
+      this.#windows[ring].oldest,
+      log.next,
+      ...(range ? [range.from, range.to] : []),
+    ];
+  }
+
   /** Snapshot sequence numbers within this epoch without exposing the retained buffers. */
   status(ring: Ring) {
     this.#check();
@@ -428,7 +462,7 @@ export class CanRoverQueues {
   }
 
   /** Transmit one queued record, subject to the shared broker window. */
-  send() {
+  send(tp?: number) {
     this.#check();
     if (!this.#granted) return;
     this.#queueReports();
@@ -465,7 +499,7 @@ export class CanRoverQueues {
               h: undefined,
               payload: recoveryPayload(ring, b, sq, raw, digest, stored),
             }
-          : publication(kind, b, sq, window.backlog);
+          : publication(kind, b, sq, window.backlog, tp);
         window.pending.set(sq, {
           b,
           digest,

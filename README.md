@@ -12,6 +12,9 @@ synthetic event and resumes it until an application receipt transfers custody.
 The [offline CANRover queue model](docs/canrover-queues.md) exercises
 independent telemetry and event replay, stuck-record recovery and explicit
 device losses with a controllable clock.
+The [CANRover qualification scenarios](docs/canrover-qualification.md)
+publish repeatable battery, alarm, status and journal timelines to an
+explicitly approved loopback test broker over either MQTT version.
 
 Linux is the supported runtime. Use the Node and pnpm pins in
 [package.json](package.json) and the scanner release defined in

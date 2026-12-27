@@ -761,6 +761,44 @@ function selectCanRover(path: string, permission: string | undefined) {
   return value;
 }
 
+/** Closed test campaign. The seed, identity, topic set and clock are never operator input. */
+type QualificationConfig = import("./transport/mqtt.ts").MqttTarget & {
+  scenario: import("./session/canrover-qualification.ts").QualificationCase;
+};
+
+let qualificationValidator:
+  | ((value: unknown) => value is QualificationConfig)
+  | undefined;
+
+/** Deny mismatched targets before opening a journal or loading the TLS adapter. */
+function selectQualification(path: string, permission: string | undefined) {
+  const value = readInput(path, "spool");
+  qualificationValidator ??= new Ajv2020({
+    ownProperties: true,
+  }).compile<QualificationConfig>({
+    type: "object",
+    additionalProperties: false,
+    required: ["scenario", ...Object.keys(mqttTargetProperties)],
+    properties: {
+      ...mqttTargetProperties,
+      scenario: {
+        enum: [
+          "live-first",
+          "history-first",
+          "offline-application",
+          "journal-replay",
+        ],
+      },
+    },
+  });
+  if (
+    !qualificationValidator(value) ||
+    permission !== `127.0.0.1:${value.port}`
+  )
+    throw new InputError("invalid-run-config");
+  return value;
+}
+
 /** The provisional MQTT gateway binds a private epoch to the approved loopback broker. */
 type MqttConfig = import("./transport/mqtt.ts").MqttTarget & {
   action: "init" | "publish" | "resume";
@@ -815,7 +853,12 @@ function digest(value: unknown): string {
 /** Pins and verifies one private input directory so later sibling reads cannot follow a replaced parent. */
 function openPlaybackRoot(
   path: string,
-  config: PlaybackRunConfig | FleetRunConfig | MqttConfig | CanRoverConfig,
+  config:
+    | PlaybackRunConfig
+    | FleetRunConfig
+    | MqttConfig
+    | CanRoverConfig
+    | QualificationConfig,
 ) {
   const fd = fileOperation(
     () =>
@@ -1079,10 +1122,19 @@ export async function runTcp(
       ReturnType<typeof import("./session/canrover.ts").runCanRover>
     >,
   ) => void = () => {},
+  observeQualification: (
+    result: Awaited<
+      ReturnType<
+        typeof import("./session/canrover-qualification.ts").runQualification
+      >
+    >,
+  ) => void = () => {},
 ): Promise<number> {
   const [, flag, path] = args;
   const requiresBrokerPermission =
-    args[0] === "mqtt" || args[0] === "canrover-boot";
+    args[0] === "mqtt" ||
+    args[0] === "canrover-boot" ||
+    args[0] === "canrover-qualify";
   if (
     flag !== "--config" ||
     !path ||
@@ -1094,6 +1146,36 @@ export async function runTcp(
     return 2;
   }
   try {
+    if (args[0] === "canrover-qualify") {
+      const config = selectQualification(path, args[4]);
+      const input = openPlaybackRoot(path, config);
+      try {
+        const { runQualification } = await import(
+          "./session/canrover-qualification.ts"
+        );
+        const { MqttStore } = await import("./storage/mqtt.ts");
+        const { exchangeQualification } = await import("./transport/mqtt.ts");
+        const store = new MqttStore(
+          resolve(input.root, "private-qualification"),
+        );
+        try {
+          const result = await runQualification({
+            scenario: config.scenario,
+            signal,
+            store,
+            sha256: (bytes) => createHash("sha256").update(bytes).digest("hex"),
+            exchange: (attempt) => exchangeQualification(config, attempt),
+          });
+          observeQualification(result);
+          if (result.status === "cancelled") return 130;
+          return result.status === "complete" ? 0 : 3;
+        } finally {
+          store.close();
+        }
+      } finally {
+        input.close();
+      }
+    }
     if (args[0] === "canrover-boot") {
       const config = selectCanRover(path, args[4]);
       const input = openPlaybackRoot(path, config);
@@ -1310,6 +1392,7 @@ if (
     args[0] === "run" ||
     args[0] === "mqtt" ||
     args[0] === "canrover-boot" ||
+    args[0] === "canrover-qualify" ||
     args[0] === "resume" ||
     args[0] === "fault" ||
     args[0] === "fleet" ||
@@ -1333,6 +1416,7 @@ if (
             `${JSON.stringify({ status: receipt.status, packets: receipt.packets, acknowledged: receipt.acknowledged, denied: receipt.denied, disconnected: receipt.disconnected })}\n`,
           ),
         (receipt) => process.stdout.write(`${JSON.stringify(receipt)}\n`),
+        (result) => process.stdout.write(`${JSON.stringify(result)}\n`),
         (result) => process.stdout.write(`${JSON.stringify(result)}\n`),
         (result) => process.stdout.write(`${JSON.stringify(result)}\n`),
       );
