@@ -5,7 +5,6 @@ import type {
   QualificationPublication,
 } from "../session/canrover-qualification.ts";
 import type { MqttAttempt, MqttResult } from "../session/mqtt.ts";
-import { SpoolError } from "../session/spool.ts";
 import {
   canRoverAck,
   canRoverBoot,
@@ -457,6 +456,9 @@ function converse(
   });
 }
 
+// Only socket reads, closure and rejected peer packets represent an interrupted run.
+const interrupted = Symbol("mqtt-interrupted");
+
 /** One granted clean session. A failed transfer ends the whole disposable run. */
 export async function exchangeQualification(
   target: MqttTarget,
@@ -468,14 +470,14 @@ export async function exchangeQualification(
     attempt.will.length > 255
   )
     return false;
-  let storageError: SpoolError | undefined;
+  let failure: { error: unknown } | undefined;
   const program = Effect.gen(function* () {
     const { socket } = yield* brokerSocket(target);
     return yield* Effect.promise(async () => {
       try {
         return await qualify(socket, target.version === "5.0", attempt);
       } catch (error) {
-        if (error instanceof SpoolError) storageError = error;
+        if (error !== interrupted) failure = { error };
         return false;
       }
     });
@@ -484,18 +486,18 @@ export async function exchangeQualification(
     Effect.catch(() => Effect.succeed(false)),
   );
   const result = await Effect.runPromise(program);
-  if (storageError) throw storageError;
+  if (failure) throw failure.error;
   return result;
 }
 
 /** Read one bounded packet at a time, retaining only the remainder of this TLS chunk. */
-function reader(socket: TLSSocket) {
+function packetChannel(socket: TLSSocket) {
   const input = socket[Symbol.asyncIterator]();
   let pending = Buffer.alloc(0);
 
-  /** The peer cannot send bytes acknowledging a request still to be written. */
+  /** Reject any locally buffered reply that preceded the next request. */
   function write(bytes: Buffer) {
-    if (pending.length || socket.destroyed) throw new Error("mqtt-order");
+    if (pending.length || socket.destroyed) throw interrupted;
     socket.write(bytes);
   }
 
@@ -507,8 +509,7 @@ function reader(socket: TLSSocket) {
         (pending.readUInt8(1) < 128 || pending.length >= 3)
       ) {
         const length = boundedLength(pending, 1);
-        if (!length || length.start + length.size > 1024)
-          throw new Error("mqtt-packet");
+        if (!length || length.start + length.size > 1024) throw interrupted;
         const end = length.start + length.size;
         if (pending.length >= end) {
           const header = pending.readUInt8(0);
@@ -517,12 +518,24 @@ function reader(socket: TLSSocket) {
           return { header, body };
         }
       }
-      const chunk = await input.next();
-      if (chunk.done) throw new Error("mqtt-closed");
+      const chunk = await input.next().catch(() => {
+        throw interrupted;
+      });
+      if (chunk.done) throw interrupted;
       pending = Buffer.concat([pending, chunk.value]);
     }
   }
-  return { write, read };
+
+  /** A failed end callback can precede error and close. Only finish proves the local flush. */
+  function disconnect() {
+    if (pending.length || socket.destroyed) return false;
+    return new Promise<boolean>((resolve) => {
+      socket.once("close", () => resolve(false));
+      socket.once("finish", () => resolve(socket.writableFinished));
+      socket.end(packet(0xe0));
+    });
+  }
+  return { write, read, disconnect };
 }
 
 /** Restrict this adapter to the commissioned device channels and metadata limits. */
@@ -560,7 +573,7 @@ async function qualify(
   v5: boolean,
   { signal, will, frames }: QualificationAttempt,
 ) {
-  const { write, read } = reader(socket);
+  const { write, read, disconnect } = packetChannel(socket);
   const close = () => {
     socket.destroy();
   };
@@ -611,6 +624,7 @@ async function qualify(
       timer = setTimeout(close, 30000);
       let broker = false;
       let received = !confirm;
+      let quarantined = false;
       if (confirm) receiptTimer = setTimeout(close, 120000);
       while (!broker || !received) {
         const { header, body } = await read();
@@ -638,17 +652,17 @@ async function qualify(
             (error) => resolve(!error),
           );
         });
-        if (!acknowledged || !outcome || outcome === "quarantined")
-          return false;
+        if (!acknowledged || !outcome) return false;
+        quarantined = outcome === "quarantined";
         received = true;
         clearTimeout(receiptTimer);
       }
+
+      // Even quarantine must finish the independent publisher PUBACK exchange.
+      if (quarantined) return false;
     }
     timer = setTimeout(close, 30000);
-    return await new Promise<boolean>((resolve) => {
-      socket.once("close", () => resolve(false));
-      socket.end(packet(0xe0), () => resolve(!signal.aborted));
-    });
+    return (await disconnect()) && !signal.aborted;
   } finally {
     clearTimeout(timer);
     clearTimeout(receiptTimer);

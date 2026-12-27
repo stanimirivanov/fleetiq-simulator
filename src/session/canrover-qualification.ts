@@ -138,20 +138,20 @@ function bootAttempt(
 
   /** Freeze queue edges at capture, including the deliberately delayed snapshot. */
   const status = (
-    ev: Parameters<typeof qualificationStatus>[2],
+    ev: Parameters<typeof qualificationStatus>[0]["ev"],
     alarm = false,
   ) =>
     retained(
       "status",
-      qualificationStatus(
+      qualificationStatus({
         b,
-        Math.floor(elapsed / 1000),
+        up: Math.floor(elapsed / 1000),
         ev,
-        sender.position("e"),
-        sender.position("t"),
-        tp(),
+        e: sender.position("e"),
+        t: sender.position("t"),
+        tp: tp(),
         alarm,
-      ),
+      }),
     );
 
   /** Serialize the single MQTT slot. A broker PUBACK can never confirm an original. */
@@ -187,6 +187,7 @@ function bootAttempt(
       yield* drain();
       if (b === 412) {
         sender.failWrite("t");
+        advance(1000);
         yield status("change");
         yield* drain();
       }

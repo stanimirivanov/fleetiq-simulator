@@ -148,7 +148,7 @@ All three boots lack UTC. Never apply the other cases' anchors.
 | Boot | Expected order and progress |
 |---|---|
 | 411 | E1128 and T16950 confirmed. Stop at 59,999 ms, after the 5 s E journal and just before the 60 s T journal. |
-| 412 | E1129 then byte-identical T16950 from boot 411. A failed write consumes T16951. Status shows T [16952,16952,16951,16951]. E1130 reports one actual drop and acceptance closes it. Journal at 60 s. |
+| 412 | E1129 then byte-identical T16950 from boot 411. A failed write consumes T16951. At uptime 1 s the change after birth at 0 s shows T [16952,16952,16951,16951]. E1130 reports one actual drop and acceptance closes it. Journal at 60 s. |
 | 413 | Reformat T only. E1131 boot and E1132 `queue.reset` precede T0. End at 60 s with E [1133,1133] and T [1,1]. |
 
 Expect **8** receipts for seven distinct originals, one explicit gap and

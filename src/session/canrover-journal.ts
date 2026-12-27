@@ -1,8 +1,10 @@
 import { Ajv2020 } from "ajv/dist/2020.js";
 import type { CanRoverReceipt } from "../wire/canrover.ts";
+import { qualificationKinds } from "../wire/canrover-qualification.ts";
 import {
   type DropRange,
   type DropReport,
+  isTelemetry,
   type QueueKind,
   queueRecord,
 } from "../wire/canrover-queue.ts";
@@ -109,14 +111,14 @@ function validator(version: Checkpoint["version"]) {
           "evt",
           "reset-e",
           "reset-t",
-          ...(qualification ? ["anchor", "clear"] : []),
+          ...(qualification ? qualificationKinds.e : []),
         ],
         rowLimit.e,
         legacy,
       ),
       t: schema(
         "t",
-        ["diag", "tlm", ...(qualification ? ["battery", "change"] : [])],
+        ["diag", "tlm", ...(qualification ? qualificationKinds.t : [])],
         rowLimit.t,
         legacy,
       ),
@@ -299,9 +301,7 @@ export function mount(
 /** Events and alarms share E. Telemetry and diagnostics share T. */
 export function ringOf(kind: QueueKind): Ring {
   return kind === "diag" ||
-    kind === "tlm" ||
-    kind === "change" ||
-    kind === "battery" ||
+    isTelemetry(kind) ||
     kind === "stored-t" ||
     kind === "opaque-t"
     ? "t"

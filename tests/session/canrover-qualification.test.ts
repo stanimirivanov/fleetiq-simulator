@@ -210,6 +210,10 @@ test("the offline application can replay active and clear once despite the late 
 test("the 59,999 ms reboot replays only T, then reports a failed write and resets T under a higher boot", async () => {
   const rows = await trace("journal-replay");
   assert.deepEqual(
+    rows.filter((r) => r.b === 412 && r.ev).map((r) => r.up),
+    [0, 1, 60],
+  );
+  assert.deepEqual(
     rows.filter((r) => r.sq !== undefined).map((r) => [r.b, r.sq, r.k ?? r.mt]),
     [
       [411, 1128, "device.boot"],
@@ -256,4 +260,19 @@ test("an interrupted exchange cannot report completion or provision another boot
   });
   assert.equal(result.status, "incomplete");
   assert.equal(attempts, 1);
+});
+
+test("publication UTC milliseconds are admitted only for qualification before any queue effect", () => {
+  for (const qualification of [false, true]) {
+    const store = memory();
+    const sender = new CanRoverQueues({ store, sha256, start, qualification });
+    const before = store.read();
+    for (const tp of qualification
+      ? [-1, 0.5, NaN, Number.MAX_SAFE_INTEGER + 1]
+      : [1798106410300]) {
+      assert.throws(() => sender.capture(["tlm"], tp), /spool-invalid/);
+      assert.throws(() => sender.send(tp), /spool-invalid/);
+      assert.equal(store.read(), before);
+    }
+  }
 });

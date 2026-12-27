@@ -1,4 +1,5 @@
 import {
+  isQualificationKind,
   publicationClock,
   type QualificationKind,
   qualificationRecord,
@@ -40,6 +41,11 @@ export type QueueKind =
   | "boot"
   | "reset-t"
   | "reset-e";
+
+/** These recipes share a T sequence with diagnostics but can also produce a live copy. */
+export function isTelemetry(kind: QueueKind) {
+  return kind === "tlm" || kind === "battery" || kind === "change";
+}
 
 /** Reject non-integral and out-of-epoch values before any Buffer coercion. */
 function checkCounter(value: number) {
@@ -149,12 +155,7 @@ export function queueRecord(
   history = false,
   tp?: number,
 ): Buffer {
-  if (
-    kind === "battery" ||
-    kind === "change" ||
-    kind === "anchor" ||
-    kind === "clear"
-  ) {
+  if (isQualificationKind(kind)) {
     checkCounter(b);
     checkCounter(sq);
     return qualificationRecord(kind, b, sq, history, tp);

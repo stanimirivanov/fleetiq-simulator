@@ -4,9 +4,13 @@ import {
   canRoverPrefix,
   canRoverReceipts,
 } from "../wire/canrover.ts";
-import type { QualificationKind } from "../wire/canrover-qualification.ts";
+import {
+  isQualificationKind,
+  type QualificationKind,
+} from "../wire/canrover-qualification.ts";
 import {
   isStored,
+  isTelemetry,
   type QueueKind,
   queueRecord,
   recoveryPayload,
@@ -40,11 +44,6 @@ type Options = {
 
 const order = ["e", "t"] as const;
 
-/** Only raw telemetry gets live copies on backlog. */
-function telemetry(kind: QueueKind) {
-  return kind === "tlm" || kind === "battery" || kind === "change";
-}
-
 /** Build an owned publication for the synthetic device. Only queued sends get MQTT slots. */
 function publication(
   kind: QueueKind,
@@ -53,7 +52,7 @@ function publication(
   history: boolean,
   tp?: number,
 ) {
-  const suffix = telemetry(kind)
+  const suffix = isTelemetry(kind)
     ? history
       ? "tlm/hist"
       : "tlm/live"
@@ -142,7 +141,7 @@ export class CanRoverQueues {
       log.next++;
       const window = this.#windows[ring];
       window.update(log.next, this.#limit);
-      if (telemetry(kind) && this.#granted && window.backlog) {
+      if (isTelemetry(kind) && this.#granted && window.backlog) {
         live.push({
           ...publication(kind, this.#state.b, log.next - 1, false, tp),
           qos: 0,
@@ -154,21 +153,34 @@ export class CanRoverQueues {
     return live;
   }
 
-  /** Queue simultaneous captures in input order. Offline captures have no live copy. */
+  /** Only the qualification profile supplies UTC publication milliseconds, never persisted or hashed. */
+  #checkClock(tp?: number) {
+    if (
+      tp !== undefined &&
+      (this.#state.version !== "canrover-qualification-v1" ||
+        !Number.isSafeInteger(tp) ||
+        tp < 0)
+    )
+      throw new SpoolError("spool-invalid");
+  }
+
+  /** Queue in input order. Optional tp in UTC ms applies only to immediate qualification copies. */
   capture(
     kinds: readonly ("evt" | "alm" | "diag" | "tlm" | QualificationKind)[],
     tp?: number,
   ) {
     this.#check();
+    this.#checkClock(tp);
     if (!Array.isArray(kinds) || kinds.length > 138000)
       throw new SpoolError("spool-invalid");
     const captured = [...kinds];
-    const allowed = ["evt", "alm", "diag", "tlm"];
-    if (this.#state.version === "canrover-qualification-v1")
-      allowed.push("anchor", "clear", "change", "battery");
+    const qualification = this.#state.version === "canrover-qualification-v1";
     if (
-      captured.some((kind) => !allowed.includes(kind)) ||
-      (tp !== undefined && (!Number.isSafeInteger(tp) || tp < 0))
+      captured.some(
+        (kind) =>
+          !["evt", "alm", "diag", "tlm"].includes(kind) &&
+          !(qualification && isQualificationKind(kind)),
+      )
     )
       throw new SpoolError("spool-invalid");
     return this.#append(captured, tp);
@@ -461,9 +473,10 @@ export class CanRoverQueues {
     this.#recoveries.set(key, this.#nowMs + 86400000);
   }
 
-  /** Transmit one queued record, subject to the shared broker window. */
+  /** Send in the shared window. Qualification tp is UTC ms for this ordinary publication only. */
   send(tp?: number) {
     this.#check();
+    this.#checkClock(tp);
     if (!this.#granted) return;
     this.#queueReports();
     if (this.#flights.size >= this.#limit) return;

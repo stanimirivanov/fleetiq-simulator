@@ -82,7 +82,23 @@ function batteryRecord(header: Record<string, Value>) {
 }
 
 /** These additional immutable recipes belong only to the qualification journal. */
-export type QualificationKind = "battery" | "change" | "anchor" | "clear";
+export const qualificationKinds = Object.freeze({
+  e: Object.freeze(["anchor", "clear"] as const),
+  t: Object.freeze(["battery", "change"] as const),
+});
+
+/** Only these additional captures may enter the qualification journal. */
+export type QualificationKind = (typeof qualificationKinds)["e" | "t"][number];
+
+const kinds = new Set<unknown>([
+  ...qualificationKinds.e,
+  ...qualificationKinds.t,
+]);
+
+/** Exclude internal recipes and unknown values at capture and dispatch. */
+export function isQualificationKind(kind: unknown): kind is QualificationKind {
+  return kinds.has(kind);
+}
 
 /** In queue templates the optional tp pair precedes tq and follows sq or st. */
 export function publicationClock(tp: number) {
@@ -205,15 +221,23 @@ export function qualificationMetadata(b: number, tp?: number) {
 }
 
 /** FMS §4.3.2. These small schedules never fill one percent of T. */
-export function qualificationStatus(
-  b: number,
-  up: number,
-  ev: "birth" | "change" | "hb" | "shutdown",
-  e: number[],
-  t: number[],
-  tp?: number,
+export function qualificationStatus({
+  b,
+  up,
+  ev,
+  e,
+  t,
+  tp,
   alarm = false,
-) {
+}: {
+  b: number;
+  up: number;
+  ev: "birth" | "change" | "hb" | "shutdown";
+  e: number[];
+  t: number[];
+  tp?: number;
+  alarm?: boolean;
+}) {
   return encode({
     pv: [1, 0],
     mt: "status",

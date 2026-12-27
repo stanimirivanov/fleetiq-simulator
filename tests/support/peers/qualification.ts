@@ -13,7 +13,9 @@ type Fault =
   | "withhold"
   | "retained"
   | "wrong-digest"
+  | "trailing"
   | "quarantine"
+  | "held-puback"
   | "silent"
   | "reject"
   | "no-retain";
@@ -35,6 +37,7 @@ export async function qualificationBroker(
     { ...server, ca: client.cert, requestCert: true, rejectUnauthorized: true },
     (socket) => {
       sockets.add(socket);
+      socket.setNoDelay(true);
       socket.on("close", () => {
         sockets.delete(socket);
         closed++;
@@ -187,6 +190,10 @@ export async function qualificationBroker(
         }
         const ack = Buffer.of(0x40, 2, 0, packetId);
         if (state) {
+          if (fault === "trailing" && fields.ev === "shutdown") {
+            socket.write(Buffer.concat([ack, Buffer.of(0xe0, 0)]));
+            return;
+          }
           socket.write(ack);
           return;
         }
@@ -198,7 +205,14 @@ export async function qualificationBroker(
           socket.end(Buffer.of(0x40, 3, 0, packetId, 0x87));
           return;
         }
-        const reply = replyTo(payload, fault === "quarantine");
+        const reply = replyTo(
+          payload,
+          fault === "quarantine" || fault === "held-puback",
+        );
+        if (fault === "held-puback") {
+          socket.write(delivery(version, reply, ++receipts));
+          return;
+        }
         if (fault === "retained") {
           socket.write(ack);
           socket.end(delivery(version, reply, 1, 0x33));
