@@ -7,7 +7,7 @@ export class Window {
   nextSend: number;
   backlog = false;
 
-  /** Once entered, history lasts through the last queued send on this connection. */
+  /** History lasts until all unsent work on this connection is sent or retired. */
   update(next: number, limit: number) {
     this.nextSend = Math.max(this.nextSend, this.oldest);
     while (this.confirmed.has(this.nextSend)) this.nextSend++;
@@ -81,7 +81,7 @@ export class Window {
     return this.nextSend;
   }
 
-  /** Reconnect rewinds all unsent work and timers while keeping receipt eligibility. */
+  /** Rewind queued work and clear connection send times. Keep receipt eligibility and recovery state. */
   rewind(next: number, limit: number) {
     for (const sent of this.pending.values()) delete sent.sentAtMs;
     this.held.clear();

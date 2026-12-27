@@ -231,7 +231,10 @@ export class CanRoverQueues {
     return live;
   }
 
-  /** Freeze one final range per drained ring. Preserve it if E cannot yet fit the event. */
+  /**
+   * Freeze one range after initial drain or when a quarantined report is due
+   * again. Keep the range open if E cannot yet fit the event.
+   */
   #queueReports() {
     if (!this.#granted) return;
     for (const ring of order) {

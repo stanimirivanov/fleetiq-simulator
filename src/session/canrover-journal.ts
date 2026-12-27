@@ -354,7 +354,10 @@ export function openRange(log: Log, events: Log) {
   return log.drop && { ...log.drop };
 }
 
-/** Return the affected ring only for the current report. Historical replays own no losses. */
+/**
+ * Acceptance closes the frozen losses. Quarantine or loss of the report
+ * puts them back in the open range. Return the ring only for its current report.
+ */
 export function releaseReport(
   state: Record<Ring, Log>,
   sq: number,
