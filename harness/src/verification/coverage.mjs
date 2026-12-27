@@ -14,6 +14,7 @@ export const groups = [
     name: "wire",
     tests: [
       "tests/wire/mqtt.test.ts",
+      "tests/wire/canrover.test.ts",
       "tests/wire/codec8.test.ts",
       "tests/wire/codec8-oracle.test.ts",
       "tests/wire/codec8e.test.ts",
@@ -23,6 +24,7 @@ export const groups = [
     ],
     sources: [
       "src/wire/mqtt.ts",
+      "src/wire/canrover.ts",
       "src/wire/codec8.ts",
       "src/wire/codec8e.ts",
       "src/wire/codec16.ts",
@@ -55,11 +57,13 @@ export const groups = [
     name: "session",
     tests: [
       "tests/transport/mqtt.test.ts",
+      "tests/transport/canrover.test.ts",
       "tests/transport/tcp-acknowledgement.test.ts",
       "tests/transport/tcp-recovery.test.ts",
       "tests/transport/durable-tcp.test.ts",
       "tests/transport/tcp-deadlines.test.ts",
       "tests/session/mqtt.test.ts",
+      "tests/session/canrover.test.ts",
       "tests/session/bounds.test.ts",
       "tests/session/pacing.test.ts",
       "tests/transport/compose-dns.test.ts",
@@ -73,6 +77,7 @@ export const groups = [
     ],
     sources: [
       "src/session/mqtt.ts",
+      "src/session/canrover.ts",
       "src/session/state.ts",
       "src/session/pacing.ts",
       "src/session/command.ts",
@@ -104,6 +109,7 @@ export const groups = [
     name: "cli",
     tests: [
       "tests/cli/mqtt.test.ts",
+      "tests/cli/canrover.test.ts",
       "tests/cli/offline-encoding.test.ts",
       "tests/cli/configuration.test.ts",
       "tests/cli/identity-boundary.test.ts",
