@@ -12,7 +12,8 @@ node --test tests/storage/canrover-queues.test.ts
 The first command compares stable CBOR against the [pinned vectors](canrover-boot.md#reproduce-the-simulator-evidence)
 and checks send order, topics, custody and clocks. The second interrupts the
 real private MQTT spool before rename, after rename and after directory sync
-at each journal boundary. It reopens the store under a new writer lock.
+at each journal boundary. A separate process exits at 59,999 ms. The next
+writer replays the original T5 and queues a new boot after journaled E1.
 
 ## Drive a schedule
 

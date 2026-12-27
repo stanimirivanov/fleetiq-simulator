@@ -171,10 +171,24 @@ test("platform #779 sends both live copies but only T127 can earn a receipt befo
     assert.equal(deliver(sender, c, confirm(next)).length, 1);
   }
 
-  // T127 joins the active backlog in the same tick as T126 drains.
-  const [live127] = sender.capture(["tlm"]);
-  assert.equal(deliver(sender, c, confirm(hop(sender, c))).length, 1);
-  assert.deepEqual(sender.status("t").unsent, [127]);
+  // Capture T127 before draining the last queued batch. In the same tick the
+  // peer confirms T126 before observing T127's live publication (#779 row 1).
+  const copies = sender.capture(["tlm"]);
+  const last = hop(sender, c);
+  assert.equal(last.sq, 126);
+  assert.equal(deliver(sender, c, confirm(last)).length, 1);
+  const [live127] = copies;
+  assert.ok(live127);
+  assert.deepEqual(
+    [live127.topic, live127.qos, live127.h, live127.sq],
+    [`${prefix}tlm/live`, 0, undefined, 127],
+  );
+  assert.deepEqual(sender.status("t"), {
+    unsent: [127],
+    pending: [0],
+    oldest: 0,
+    backlog: true,
+  });
   const [live128] = sender.capture(["tlm"]);
   assert.ok(live127 && live128);
   assert.deepEqual(
@@ -587,4 +601,59 @@ test("invalid capture kinds and absent connection handles cannot change the dura
   }
   Reflect.apply(sender.grant, sender, [undefined, ackTopic, 1]);
   assert.equal(sender.send(), undefined);
+});
+
+test("reboot restores a retained T backlog before any new capture or grant", () => {
+  for (const count of [4, 5]) {
+    const store = memory();
+    const before = new CanRoverQueues({ store, sha256, start: origin });
+    before.capture(Array(count).fill("tlm"));
+    const sender = new CanRoverQueues({ store, sha256, start: "reboot" });
+    const history = count === 5;
+    assert.equal(sender.status("t").backlog, history);
+    const c = granted(sender);
+    assert.equal(hop(sender, c).b, 412);
+    assert.equal(hop(sender, c).b, 413);
+    for (let i = 0; i < count; i++) {
+      const row = hop(sender, c);
+      assert.deepEqual(
+        [row.topic, row.h, row.sq],
+        [
+          history ? `${prefix}tlm/hist` : `${prefix}tlm/live`,
+          history ? true : undefined,
+          i,
+        ],
+      );
+    }
+    assert.equal(sender.status("t").backlog, false);
+    assert.equal(sender.send(), undefined);
+  }
+});
+
+test("failed jitter draws fence the expired connection and preserve the original spool", () => {
+  for (const jitter of [
+    () => Number.NaN,
+    () => -2,
+    () => {
+      throw new Error("synthetic draw failure");
+    },
+  ]) {
+    const store = memory();
+    const sender = new CanRoverQueues({ store, sha256, start, jitter });
+    sender.capture(["diag"]);
+    const c = granted(sender);
+    hop(sender, c);
+    const original = store.read();
+    assert.throws(
+      () => sender.advanceTo(120000),
+      /^RangeError: invalid-jitter$/,
+    );
+    assert.throws(
+      () => deliver(sender, c, mixed),
+      /^RangeError: invalid-jitter$/,
+    );
+    assert.throws(() => sender.send(), /^RangeError: invalid-jitter$/);
+    assert.throws(() => sender.connect(), /^RangeError: invalid-jitter$/);
+    assert.equal(store.read(), original);
+  }
 });

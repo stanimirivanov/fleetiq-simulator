@@ -6,6 +6,7 @@ import {
 } from "../wire/canrover.ts";
 import { type QueueKind, queueRecord } from "../wire/canrover-queue.ts";
 import {
+  firstRetainedSequence,
   type Log,
   mount,
   occupied,
@@ -31,22 +32,22 @@ const order = ["e", "t"] as const;
 /** Read and send positions advance separately from the durable cursor. */
 class Window {
   oldest: number;
-  unsent: number;
+  nextSend: number;
   backlog = false;
 
   /** Once entered, history lasts through the last queued send on this connection. */
   update(next: number, limit: number) {
-    this.unsent = Math.max(this.unsent, this.oldest);
-    while (this.confirmed.has(this.unsent)) this.unsent++;
-    let count = next - this.unsent;
-    for (const sq of this.confirmed) if (sq >= this.unsent) count--;
+    this.nextSend = Math.max(this.nextSend, this.oldest);
+    while (this.confirmed.has(this.nextSend)) this.nextSend++;
+    let count = next - this.nextSend;
+    for (const sq of this.confirmed) if (sq >= this.nextSend) count--;
     if (count > limit) this.backlog = true;
     if (count === 0) this.backlog = false;
   }
 
   readonly pending = new Map<
     number,
-    { b: number; digest: string; sentAt?: number }
+    { b: number; digest: string; sentAtMs?: number }
   >();
   readonly confirmed = new Set<number>();
 
@@ -61,9 +62,10 @@ class Window {
   }
 
   /** Initially every record retained by the journal needs a queued send. */
-  constructor(log: Log) {
-    this.oldest = log.next - log.rows.length;
-    this.unsent = this.oldest;
+  constructor(log: Log, limit: number) {
+    this.oldest = firstRetainedSequence(log);
+    this.nextSend = this.oldest;
+    this.update(log.next, limit);
   }
 }
 
@@ -98,14 +100,14 @@ export class CanRoverQueues {
   readonly #bytes: Record<Ring, number>;
   readonly #windows: Record<Ring, Window>;
   #connection?: symbol;
-  #now = 0;
-  #retryAt = 0;
-  #backoff = 5000;
-  #connectedAt = 0;
+  #nowMs = 0;
+  #retryAtMs = 0;
+  #backoffMs = 5000;
+  #connectedAtMs = 0;
   #granted = false;
   readonly #flights = new Map<number, number>();
   #packetId = 1;
-  #failed = false;
+  #failure?: "spool-io" | "invalid-jitter";
 
   /** Provision a synthetic sequence origin and persist the boot before connecting. */
   constructor(options: Options) {
@@ -119,8 +121,8 @@ export class CanRoverQueues {
     this.#state = mount(store.read(), options);
     this.#bytes = { e: occupied(this.#state.e), t: occupied(this.#state.t) };
     this.#windows = {
-      e: new Window(this.#state.e),
-      t: new Window(this.#state.t),
+      e: new Window(this.#state.e, inflight),
+      t: new Window(this.#state.t, inflight),
     };
     this.#append(
       reset ? ["boot", reset === "t" ? "reset-t" : "reset-e"] : ["boot"],
@@ -129,14 +131,16 @@ export class CanRoverQueues {
 
   /** An interrupted replacement leaves the authoritative side unknown until reopen. */
   #commit() {
-    this.#failed = true;
+    this.#failure = "spool-io";
     this.#store.write(JSON.stringify(this.#state));
-    this.#failed = false;
+    this.#failure = undefined;
   }
 
-  /** Refuse further activity on a poisoned checkpoint. */
+  /** Stop after either an uncertain write or a failed backoff calculation. */
   #check() {
-    if (this.#failed) throw new SpoolError("spool-io");
+    if (this.#failure === "invalid-jitter")
+      throw new RangeError("invalid-jitter");
+    if (this.#failure) throw new SpoolError(this.#failure);
   }
 
   /** Commit the complete capture before any publication. */
@@ -176,8 +180,8 @@ export class CanRoverQueues {
   /** A new clean connection owns the subscription and all following MQTT acknowledgements. */
   connect() {
     this.#check();
-    if (this.#connection || this.#now < this.#retryAt) return;
-    this.#connectedAt = this.#now;
+    if (this.#connection || this.#nowMs < this.#retryAtMs) return;
+    this.#connectedAtMs = this.#nowMs;
     this.#connection = Symbol();
     return this.#connection;
   }
@@ -187,16 +191,16 @@ export class CanRoverQueues {
     this.#check();
     if (
       !Number.isSafeInteger(ms) ||
-      ms < this.#now ||
+      ms < this.#nowMs ||
       ms > Number.MAX_SAFE_INTEGER - 1080000
     )
       throw new RangeError("invalid-time");
     for (const ring of order) {
       const interval = ring === "e" ? 5000 : 60000;
-      if (Math.floor(ms / interval) === Math.floor(this.#now / interval))
+      if (Math.floor(ms / interval) === Math.floor(this.#nowMs / interval))
         continue;
       const log = this.#state[ring];
-      const count = this.#windows[ring].oldest - (log.next - log.rows.length);
+      const count = this.#windows[ring].oldest - firstRetainedSequence(log);
       if (count > 0) {
         log.rows.splice(0, count);
         this.#bytes[ring] = occupied(log);
@@ -204,42 +208,48 @@ export class CanRoverQueues {
       }
     }
     if (this.#connection) {
-      let deadline = this.#granted ? Infinity : this.#connectedAt + 30000;
-      for (const sentAt of this.#flights.values())
-        deadline = Math.min(deadline, sentAt + 30000);
+      let deadline = this.#granted ? Infinity : this.#connectedAtMs + 30000;
+      for (const sentAtMs of this.#flights.values())
+        deadline = Math.min(deadline, sentAtMs + 30000);
       for (const ring of order) {
         const window = this.#windows[ring];
         const oldest = window.pending.get(window.oldest);
-        if (oldest?.sentAt !== undefined)
-          deadline = Math.min(deadline, oldest.sentAt + 120000);
+        if (oldest?.sentAtMs !== undefined)
+          deadline = Math.min(deadline, oldest.sentAtMs + 120000);
       }
       if (ms >= deadline) {
-        this.#now = deadline;
+        this.#nowMs = deadline;
         this.disconnect(this.#connection);
       }
     }
-    this.#now = ms;
+    this.#nowMs = ms;
   }
 
   /** Rewind each sender independently, preserving out-of-order receipts until reboot. */
   disconnect(connection: symbol) {
     this.#check();
     if (!this.#connection || connection !== this.#connection) return;
-    const jitter = this.#jitter();
-    if (!Number.isFinite(jitter) || Math.abs(jitter) > 1) {
-      this.#failed = true;
-      throw new RangeError("invalid-jitter");
-    }
     this.#connection = undefined;
     this.#granted = false;
     this.#flights.clear();
-    if (this.#now - this.#connectedAt >= 300000) this.#backoff = 5000;
-    this.#retryAt = this.#now + Math.round(this.#backoff * (1 + 0.2 * jitter));
-    this.#backoff = Math.min(900000, this.#backoff * 2);
+    this.#failure = "invalid-jitter";
+    let jitter: number;
+    try {
+      jitter = this.#jitter();
+    } catch {
+      throw new RangeError("invalid-jitter");
+    }
+    if (!Number.isFinite(jitter) || Math.abs(jitter) > 1)
+      throw new RangeError("invalid-jitter");
+    this.#failure = undefined;
+    if (this.#nowMs - this.#connectedAtMs >= 300000) this.#backoffMs = 5000;
+    this.#retryAtMs =
+      this.#nowMs + Math.round(this.#backoffMs * (1 + 0.2 * jitter));
+    this.#backoffMs = Math.min(900000, this.#backoffMs * 2);
     for (const ring of order) {
       const window = this.#windows[ring];
-      for (const sent of window.pending.values()) delete sent.sentAt;
-      window.unsent = window.oldest;
+      for (const sent of window.pending.values()) delete sent.sentAtMs;
+      window.nextSend = window.oldest;
       window.backlog = false;
       window.update(this.#state[ring].next, this.#limit);
     }
@@ -257,9 +267,10 @@ export class CanRoverQueues {
   /** Snapshot sequence numbers within this epoch without exposing the retained buffers. */
   status(ring: Ring) {
     this.#check();
-    const { pending, oldest, confirmed, unsent, backlog } = this.#windows[ring];
+    const { pending, oldest, confirmed, nextSend, backlog } =
+      this.#windows[ring];
     const queued = [];
-    for (let i = unsent; i < this.#state[ring].next; i++)
+    for (let i = nextSend; i < this.#state[ring].next; i++)
       if (!confirmed.has(i)) queued.push(i);
     return { oldest, pending: [...pending.keys()], unsent: queued, backlog };
   }
@@ -302,24 +313,24 @@ export class CanRoverQueues {
     for (const ring of order) {
       const window = this.#windows[ring];
       const log = this.#state[ring];
-      if (window.unsent - window.oldest >= 128) continue;
-      const sq = window.unsent;
-      const row = log.rows[sq - (log.next - log.rows.length)];
+      if (window.nextSend - window.oldest >= 128) continue;
+      const sq = window.nextSend;
+      const row = log.rows[sq - firstRetainedSequence(log)];
       if (!row) continue;
       const [b, kind] = row;
       const digest = this.#sha256(queueRecord(kind, b, sq)).slice(0, 32);
-      window.pending.set(sq, { b, digest, sentAt: this.#now });
+      window.pending.set(sq, { b, digest, sentAtMs: this.#nowMs });
       while (this.#flights.has(this.#packetId))
         this.#packetId = (this.#packetId % 65535) + 1;
       const packetId = this.#packetId;
       this.#packetId = (packetId % 65535) + 1;
-      this.#flights.set(packetId, this.#now);
+      this.#flights.set(packetId, this.#nowMs);
       const sent = {
         ...publication(kind, b, sq, window.backlog),
         qos: 1,
         packetId,
       };
-      window.unsent++;
+      window.nextSend++;
       window.update(log.next, this.#limit);
       return sent;
     }

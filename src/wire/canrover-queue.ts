@@ -46,7 +46,11 @@ const templates = {
   },
 };
 
-/** FMS §4.3.5 events. The optional d pair precedes h in deterministic key order. */
+/**
+ * FMS §4.3.5 at dannypm/CANRover@cd8a61068cdb5c573c13933947fbb4cfdf6633b9.
+ * Use E1's timing for a synthetic +3000 ms NTP clock.step and queue.reset
+ * after reformat. The d pair precedes h in deterministic key order.
+ */
 function event(kind: Exclude<QueueKind, "tlm" | "diag" | "alm">) {
   if (kind === "boot")
     return {

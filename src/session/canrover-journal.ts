@@ -54,9 +54,14 @@ const valid = new Ajv2020({ ownProperties: true }).compile<Checkpoint>({
   },
 });
 
+/** Entries form a contiguous suffix. An empty log starts at the next allocation. */
+export function firstRetainedSequence(log: Log) {
+  return log.next - log.rows.length;
+}
+
 /** Charge stable record bytes, independent of JSON recipe size or connection history. */
 export function occupied(log: Log) {
-  const first = log.next - log.rows.length;
+  const first = firstRetainedSequence(log);
   return log.rows.reduce(
     (total, [b, kind], i) => total + queueRecord(kind, b, first + i).length,
     0,

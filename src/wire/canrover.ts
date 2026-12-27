@@ -24,8 +24,11 @@ export const canRoverBoot = Object.freeze({
   digest: "5becc32e691fe8edfcb53cc772ad56d8",
 });
 
-/** Both outcomes transfer custody of an ordinary event. Only acceptance indicates ingestion. */
-export type BootOutcome = "accepted" | "quarantined";
+/** Both outcomes transfer custody on either ring. Only acceptance indicates ingestion. */
+type ReceiptOutcome = "accepted" | "quarantined";
+
+/** Retain the single-event drill's public disposition type. */
+export type BootOutcome = ReceiptOutcome;
 
 // RFC 8949 §4.2 canonical three-pair map through the acks key, before the list header.
 const envelope = Buffer.from("a3626d746361636b6270768201006461636b73", "hex");
@@ -50,7 +53,7 @@ export type CanRoverReceipt = {
   ring: "e" | "t";
   b: number;
   sq: number;
-  outcome: BootOutcome;
+  outcome: ReceiptOutcome;
   digest: string;
 };
 
