@@ -1,12 +1,14 @@
 /** Only this synthetic E1-boot binding is commissioned for the one-record drill. */
 export const canRoverClientId = "CR1-000017";
-const prefix = `fms/v1/demo/dev/${canRoverClientId}/`;
+
+/** Fixed synthetic device scope shared with the offline queue model. */
+export const canRoverPrefix = `fms/v1/demo/dev/${canRoverClientId}/`;
 
 /** Non-retained event destination for the fixed device. */
-export const canRoverEvent = `${prefix}evt`;
+export const canRoverEvent = `${canRoverPrefix}evt`;
 
 /** Exact application receipt subscription, with no wildcard or alias. */
-export const canRoverAck = `${prefix}ack`;
+export const canRoverAck = `${canRoverPrefix}ack`;
 
 /**
  * E1-boot from fleetiq-platform@07acebad0a4275822950b55b9e480bf4732987f5,
@@ -43,14 +45,23 @@ function counter(bytes: Buffer, offset: number) {
   return { value, next };
 }
 
+/** An ordinary confirmation in the fixed device scope. */
+export type CanRoverReceipt = {
+  ring: "e" | "t";
+  b: number;
+  sq: number;
+  outcome: BootOutcome;
+  digest: string;
+};
+
 /**
- * Admit the complete deterministic v1.0 receipt before returning a match.
- * The broker-facing caller checks delivery flags and eligibility on this connection.
+ * Return entries only after checking the entire deterministic v1.0 receipt.
+ * The broker-facing caller checks delivery flags and record eligibility.
  */
-export function bootOutcome(
+export function canRoverReceipts(
   topic: string,
   bytes: Buffer,
-): BootOutcome | undefined {
+): CanRoverReceipt[] | undefined {
   if (
     topic !== canRoverAck ||
     bytes.length > 512 ||
@@ -60,7 +71,7 @@ export function bootOutcome(
   let offset = envelope.length;
   const count = (bytes[offset++] ?? 0) - 0x80;
   if (count < 1 || count > 8) return;
-  let match: BootOutcome | undefined;
+  const entries: CanRoverReceipt[] = [];
   const seen = new Set<string>();
   for (let i = 0; i < count; i++) {
     if (bytes[offset++] !== 0x85 || bytes[offset++] !== 0x61) return;
@@ -79,14 +90,28 @@ export function bootOutcome(
       return;
     offset += outcome.length;
     if (bytes[offset++] !== 0x50 || offset + 16 > bytes.length) return;
-    if (
-      ring === canRoverBoot.ring.charCodeAt(0) &&
-      boot.value === canRoverBoot.b &&
-      sequence.value === canRoverBoot.sq &&
-      bytes.toString("hex", offset, offset + 16) === canRoverBoot.digest
-    )
-      match = outcome === accepted ? "accepted" : "quarantined";
+    entries.push({
+      ring: ring === 0x65 ? "e" : "t",
+      b: boot.value,
+      sq: sequence.value,
+      outcome: outcome === accepted ? "accepted" : "quarantined",
+      digest: bytes.toString("hex", offset, offset + 16),
+    });
     offset += 16;
   }
-  return offset === bytes.length ? match : undefined;
+  return offset === bytes.length ? entries : undefined;
+}
+
+/** The one-event drill can settle only the pinned E1 record. */
+export function bootOutcome(
+  topic: string,
+  bytes: Buffer,
+): BootOutcome | undefined {
+  return canRoverReceipts(topic, bytes)?.find(
+    ({ ring, b, sq, digest }) =>
+      ring === canRoverBoot.ring &&
+      b === canRoverBoot.b &&
+      sq === canRoverBoot.sq &&
+      digest === canRoverBoot.digest,
+  )?.outcome;
 }

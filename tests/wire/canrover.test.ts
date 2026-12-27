@@ -1,14 +1,21 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { bootOutcome, canRoverBoot } from "../../src/wire/canrover.ts";
+import {
+  bootOutcome,
+  canRoverBoot,
+  canRoverReceipts,
+} from "../../src/wire/canrover.ts";
+import { queueRecord } from "../../src/wire/canrover-queue.ts";
 import {
   ackTopic,
   boot,
+  diagnostics,
   firstEntry,
   mixed,
   otherEntry,
   quarantine,
+  queueVectors,
   receipt,
 } from "../support/wire/canrover.ts";
 
@@ -103,5 +110,47 @@ test("a valid first entry cannot settle a partial, duplicate or non-deterministi
       bootOutcome(ackTopic, receipt(firstEntry, malformed)),
       undefined,
     );
+  }
+});
+
+test("the complete mixed list preserves both identities, outcomes and binary digests", () => {
+  assert.deepEqual(canRoverReceipts(ackTopic, mixed), [
+    {
+      ring: "e",
+      b: 412,
+      sq: 1129,
+      outcome: "accepted",
+      digest: boot.receipt_digest_hex,
+    },
+    {
+      ring: "t",
+      b: 412,
+      sq: 17192,
+      outcome: "quarantined",
+      digest: diagnostics.receipt_digest_hex,
+    },
+  ]);
+  assert.equal(
+    canRoverReceipts(ackTopic, receipt(firstEntry, otherEntry, firstEntry)),
+    undefined,
+  );
+});
+
+test("the queue's four synthetic profiles preserve the pinned stable CBOR and history insertion", () => {
+  assert.equal(queueVectors.length, 4);
+  for (const row of queueVectors) {
+    const [, b, sq] = row.identity;
+    const kind = row.record.k === "device.boot" ? "boot" : row.record.mt;
+    assert.equal(
+      queueRecord(kind, b, sq).toString("hex"),
+      row.digest_input_hex,
+    );
+    if (kind === "tlm") {
+      // T1-history without the publication clock, retaining its top-level history flag.
+      assert.equal(
+        queueRecord(kind, b, sq, true).toString("hex"),
+        "a8616219019b6168f5617081a361668484190301004813e000789e4200ff1832841903020248025807083fe2010018328419030304450c760c6b4318328419040406410205636275730063737263626131626d30194844626d7463746c6d627076820100627371194236627471a163737263646e6f6e65",
+      );
+    }
   }
 });
