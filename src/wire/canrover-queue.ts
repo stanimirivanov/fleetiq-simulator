@@ -1,3 +1,10 @@
+import {
+  isQualificationKind,
+  publicationClock,
+  type QualificationKind,
+  qualificationRecord,
+} from "./canrover-qualification.ts";
+
 /** Version 2 uses the same device layout but is opaque to the pinned server. */
 type StoredKind = "stored-t" | "stored-e" | "opaque-t" | "opaque-e";
 
@@ -26,6 +33,7 @@ export type DropReport = DropRange & { ring: "e" | "t" };
 export type QueueKind =
   | StoredKind
   | DropReport
+  | QualificationKind
   | "tlm"
   | "diag"
   | "alm"
@@ -33,6 +41,11 @@ export type QueueKind =
   | "boot"
   | "reset-t"
   | "reset-e";
+
+/** These recipes share a T sequence with diagnostics but can also produce a live copy. */
+export function isTelemetry(kind: QueueKind) {
+  return kind === "tlm" || kind === "battery" || kind === "change";
+}
 
 /** Reject non-integral and out-of-epoch values before any Buffer coercion. */
 function checkCounter(value: number) {
@@ -73,7 +86,7 @@ const templates = {
     count: 13,
     middle:
       "616b6b63616e2e6275735f6f666661741b000001a2a77eba9462627966646576696365626d7463616c6d",
-    tail: "62737466616374697665627471a263616765016373726364676e737363616964",
+    tail: "627471a263616765016373726364676e737363616964",
   },
 };
 
@@ -82,7 +95,12 @@ const templates = {
  * Use E1's timing for a synthetic +3000 ms NTP clock.step and queue.reset
  * after reformat. The d pair precedes h in deterministic key order.
  */
-function event(kind: Exclude<QueueKind, StoredKind | "tlm" | "diag" | "alm">) {
+function event(
+  kind: Exclude<
+    QueueKind,
+    StoredKind | QualificationKind | "tlm" | "diag" | "alm"
+  >,
+) {
   if (typeof kind === "object") {
     const { from, to, recs, stuck, ring } = kind;
     const detail = Buffer.concat([
@@ -135,7 +153,13 @@ export function queueRecord(
   b: number,
   sq: number,
   history = false,
+  tp?: number,
 ): Buffer {
+  if (isQualificationKind(kind)) {
+    checkCounter(b);
+    checkCounter(sq);
+    return qualificationRecord(kind, b, sq, history, tp);
+  }
   if (isStored(kind)) {
     checkCounter(b);
     checkCounter(sq);
@@ -150,9 +174,16 @@ export function queueRecord(
     return raw;
   }
   const sequence = counter(sq);
+  const clock = tp === undefined ? Buffer.alloc(0) : publicationClock(tp);
+
+  /** Count delivery-only pairs without changing the saved record. */
   const header = (count: number) =>
     Buffer.concat([
-      Buffer.of(0xa0 + count + Number(history), 0x61, 0x62),
+      Buffer.of(
+        0xa0 + count + Number(history) + Number(tp !== undefined),
+        0x61,
+        0x62,
+      ),
       counter(b),
     ]);
   const flag = history ? "6168f5" : "";
@@ -163,6 +194,8 @@ export function queueRecord(
       header(count),
       Buffer.from(flag + middle + version, "hex"),
       sequence,
+      ...(kind === "alm" ? [Buffer.from("62737466616374697665", "hex")] : []),
+      clock,
       Buffer.from(tail, "hex"),
     ];
     if (kind === "alm")
@@ -180,6 +213,7 @@ export function queueRecord(
       "hex",
     ),
     sequence,
+    clock,
     Buffer.from("627471a163737263646e6f6e6563736576", "hex"),
     Buffer.of(severity),
     Buffer.from("6373726363646576", "hex"),

@@ -1,8 +1,10 @@
 import { Ajv2020 } from "ajv/dist/2020.js";
 import type { CanRoverReceipt } from "../wire/canrover.ts";
+import { qualificationKinds } from "../wire/canrover-qualification.ts";
 import {
   type DropRange,
   type DropReport,
+  isTelemetry,
   type QueueKind,
   queueRecord,
 } from "../wire/canrover-queue.ts";
@@ -12,9 +14,10 @@ import { SpoolError } from "./spool.ts";
 export type Ring = CanRoverReceipt["ring"];
 
 /** Provision only an empty store. Explicit simulated loss is available only on reboot. */
-export type Start =
+export type Start = { qualification?: boolean } & (
   | { start: { b: number; t: number; e: number }; reset?: never }
-  | { start: "reboot"; reset?: Ring };
+  | { start: "reboot"; reset?: Ring }
+);
 
 /** The first retained sq is next minus the number of contiguous rows. */
 export type Log = {
@@ -25,9 +28,12 @@ export type Log = {
   reissue?: true;
 };
 
-/** V2 adds loss ranges, gap markers and immutable report and stored recipes. */
+/** Keep qualification recipes out of normal v1/v2 readers and their upgrade path. */
 type Checkpoint = {
-  version: "canrover-queues-v1" | "canrover-queues-v2";
+  version:
+    | "canrover-queues-v1"
+    | "canrover-queues-v2"
+    | "canrover-qualification-v1";
   b: number;
   e: Log;
   t: Log;
@@ -87,27 +93,42 @@ function schema(
 }
 
 /** Keep the former closed schema for migration without admitting v2 data under v1. */
-function validator(legacy: boolean) {
+function validator(version: Checkpoint["version"]) {
+  const legacy = version === "canrover-queues-v1";
+  const qualification = version === "canrover-qualification-v1";
   return new Ajv2020({ ownProperties: true }).compile<Checkpoint>({
     type: "object",
     additionalProperties: false,
     required: ["version", "b", "e", "t"],
     properties: {
-      version: { const: legacy ? "canrover-queues-v1" : "canrover-queues-v2" },
+      version: { const: version },
       b: u32,
       e: schema(
         "e",
-        ["boot", "alm", "evt", "reset-e", "reset-t"],
+        [
+          "boot",
+          "alm",
+          "evt",
+          "reset-e",
+          "reset-t",
+          ...(qualification ? qualificationKinds.e : []),
+        ],
         rowLimit.e,
         legacy,
       ),
-      t: schema("t", ["diag", "tlm"], rowLimit.t, legacy),
+      t: schema(
+        "t",
+        ["diag", "tlm", ...(qualification ? qualificationKinds.t : [])],
+        rowLimit.t,
+        legacy,
+      ),
     },
   });
 }
 
-const valid = validator(false);
-const validLegacy = validator(true);
+const valid = validator("canrover-queues-v2");
+const validLegacy = validator("canrover-queues-v1");
+const validQualification = validator("canrover-qualification-v1");
 
 /** Each counted loss must correspond to an allocated position. */
 function feasible(range: DropRange, next: number) {
@@ -159,8 +180,18 @@ export function occupied(log: Log) {
   );
 }
 
+/** Never let a qualification run implicitly migrate an ordinary queue. */
+function compatible(
+  value: unknown,
+  qualification: boolean,
+): value is Checkpoint {
+  return qualification
+    ? validQualification(value)
+    : valid(value) || validLegacy(value);
+}
+
 /** Mount only canonical local checkpoints with ordered boots and a feasible cursor. */
-function restore(body: string | undefined) {
+function restore(body: string | undefined, qualification: boolean) {
   if (!body || body.length > 4000000) throw new SpoolError("spool-invalid");
   let value: unknown;
   try {
@@ -169,7 +200,7 @@ function restore(body: string | undefined) {
     throw new SpoolError("spool-invalid");
   }
   if (
-    (!valid(value) && !validLegacy(value)) ||
+    !compatible(value, qualification) ||
     JSON.stringify(value) !== body ||
     value.b === 0xffffffff
   )
@@ -228,17 +259,20 @@ function restore(body: string | undefined) {
 /** Never silently replace a lost checkpoint or reuse a boot after an explicit ring reset. */
 export function mount(
   body: string | undefined,
-  { start, reset }: Start,
+  { start, reset, qualification = false }: Start,
 ): Checkpoint {
   if (
     reset !== undefined &&
     (start !== "reboot" || (reset !== "e" && reset !== "t"))
   )
     throw new SpoolError("spool-invalid");
+  const version = qualification
+    ? "canrover-qualification-v1"
+    : "canrover-queues-v2";
   if (start === "reboot") {
-    const state = restore(body);
+    const state = restore(body, qualification);
     state.b++;
-    state.version = "canrover-queues-v2";
+    state.version = version;
 
     // A report lives in E, even when it carries T's still-open loss range.
     if (reset === "e" && state.t.report !== undefined) {
@@ -257,7 +291,7 @@ export function mount(
   )
     throw new SpoolError("spool-invalid");
   return {
-    version: "canrover-queues-v2",
+    version,
     b: start.b,
     e: { next: start.e, rows: [] },
     t: { next: start.t, rows: [] },
@@ -267,7 +301,7 @@ export function mount(
 /** Events and alarms share E. Telemetry and diagnostics share T. */
 export function ringOf(kind: QueueKind): Ring {
   return kind === "diag" ||
-    kind === "tlm" ||
+    isTelemetry(kind) ||
     kind === "stored-t" ||
     kind === "opaque-t"
     ? "t"

@@ -37,7 +37,10 @@ The [session traces](../tests/session/canrover-queues.test.ts) show the calls.
    uses fixed T3 telemetry, T5 diagnostics, E2 alarms and a `clock.step` event.
    It persists compact versioned recipes with the original boot and implicit
    contiguous sequence. The recipe reconstructs stable CBOR, including the
-   original acquisition fields. There is no publication clock. Changing
+   original acquisition fields. The ordinary model has no publication clock.
+   Only the [qualification profile](canrover-qualification.md) accepts
+   optional UTC milliseconds on capture or send. These apply to live copies
+   or ordinary publications and stay outside the journal and digest. Changing
    a recipe requires a checkpoint version change.
 3. Use the handle from `connect()` for the grant, PUBACKs, receipts and
    disconnect. Supply the exact device receipt topic and QoS 1 to `grant`.

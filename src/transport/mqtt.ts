@@ -1,11 +1,16 @@
 import { connect, type TLSSocket } from "node:tls";
 import { Effect } from "effect";
+import type {
+  QualificationAttempt,
+  QualificationPublication,
+} from "../session/canrover-qualification.ts";
 import type { MqttAttempt, MqttResult } from "../session/mqtt.ts";
 import {
   canRoverAck,
   canRoverBoot,
   canRoverClientId,
   canRoverEvent,
+  canRoverPrefix,
 } from "../wire/canrover.ts";
 import { mqttClientId, mqttReceipt, mqttUplink } from "../wire/mqtt.ts";
 
@@ -56,12 +61,7 @@ const field = (s: string) =>
  * MQTT 5 advertises one inbound exchange and a 1 KiB total packet limit.
  * Retain As Published preserves the flag for rejection at the gateway.
  */
-function requests(
-  v5: boolean,
-  payload: Buffer,
-  packetId: number,
-  profile: Profile,
-) {
+function handshake(v5: boolean, profile: Profile, will?: Buffer) {
   const properties = Buffer.from(v5 ? [8, 0x21, 0, 1, 0x27, 0, 0, 4, 0] : []);
   const empty = Buffer.from(v5 ? [0] : []);
   return {
@@ -69,9 +69,17 @@ function requests(
     connect: packet(
       0x10,
       field("MQTT"),
-      Buffer.from([v5 ? 5 : 4, 2, 0, profile.keepAliveSeconds]),
+      Buffer.from([v5 ? 5 : 4, will ? 0x2e : 2, 0, profile.keepAliveSeconds]),
       properties,
       field(profile.clientId),
+      ...(will
+        ? [
+            empty,
+            field(`${canRoverPrefix}status`),
+            Buffer.of(0, will.length),
+            will,
+          ]
+        : []),
     ),
     subscribe: packet(
       0x82,
@@ -80,6 +88,19 @@ function requests(
       field(profile.receipt),
       Buffer.from([v5 ? 9 : 1]),
     ),
+  };
+}
+
+/** Keep the single-publication profiles independent of qualification traffic. */
+function requests(
+  v5: boolean,
+  payload: Buffer,
+  packetId: number,
+  profile: Profile,
+) {
+  const empty = Buffer.from(v5 ? [0] : []);
+  return {
+    ...handshake(v5, profile),
     publish: packet(
       0x32,
       field(profile.uplink),
@@ -96,6 +117,7 @@ function negotiated(
   v5: boolean,
   required: number,
   idleSeconds: number,
+  needsRetention = false,
 ) {
   if (body[0] !== 0 || body[1] !== 0) return false;
   if (!v5) return body.length === 2;
@@ -122,7 +144,11 @@ function negotiated(
     } else if ([0x24, 0x25, 0x28, 0x29, 0x2a].includes(id)) {
       if (i === body.length) return false;
       const value = body.readUInt8(i++);
-      if (value > 1 || (id === 0x24 && value !== 1)) return false;
+      if (
+        value > 1 ||
+        ((id === 0x24 || (needsRetention && id === 0x25)) && value !== 1)
+      )
+        return false;
     } else return false;
   }
   return true;
@@ -217,6 +243,32 @@ export async function exchangeCanRover(
   return exchange(target, attempt, bootProfile);
 }
 
+/** Never let a profile select a host, downgrade TLS or outlive its socket. */
+function brokerSocket({ ca, cert, key, port }: MqttTarget) {
+  return Effect.acquireRelease(
+    Effect.try(() => {
+      const socket = connect({
+        host: "127.0.0.1",
+        servername: "localhost",
+        port,
+        ca,
+        cert,
+        key,
+        rejectUnauthorized: true,
+      });
+      const closed = new Promise<void>((resolve) =>
+        socket.once("close", () => resolve()),
+      );
+      return { socket, closed };
+    }),
+    ({ socket, closed }) =>
+      Effect.promise(() => {
+        socket.destroy();
+        return closed;
+      }),
+  );
+}
+
 /** Keep TLS resources and framing common to both closed profiles. */
 async function exchange(
   target: MqttTarget,
@@ -224,32 +276,10 @@ async function exchange(
   profile: Profile,
 ): Promise<MqttResult> {
   const result: MqttResult = { puback: "none", received: false };
-  const { version, ca, cert, key, port } = target;
-  const v5 = version === "5.0";
+  const v5 = target.version === "5.0";
   const send = requests(v5, attempt.payload, attempt.packetId, profile);
   const program = Effect.gen(function* () {
-    const { socket } = yield* Effect.acquireRelease(
-      Effect.try(() => {
-        const socket = connect({
-          host: "127.0.0.1",
-          servername: "localhost",
-          port,
-          ca,
-          cert,
-          key,
-          rejectUnauthorized: true,
-        });
-        const closed = new Promise<void>((resolve) =>
-          socket.once("close", () => resolve()),
-        );
-        return { socket, closed };
-      }),
-      ({ socket, closed }) =>
-        Effect.promise(() => {
-          socket.destroy();
-          return closed;
-        }),
-    );
+    const { socket } = yield* brokerSocket(target);
     return yield* Effect.promise(() =>
       converse(socket, attempt, send, v5, result),
     );
@@ -424,4 +454,218 @@ function converse(
       }),
     );
   });
+}
+
+// Only socket reads, closure and rejected peer packets represent an interrupted run.
+const interrupted = Symbol("mqtt-interrupted");
+
+/** One granted clean session. A failed transfer ends the whole disposable run. */
+export async function exchangeQualification(
+  target: MqttTarget,
+  attempt: QualificationAttempt,
+) {
+  if (
+    attempt.signal.aborted ||
+    !attempt.will.length ||
+    attempt.will.length > 255
+  )
+    return false;
+  let failure: { error: unknown } | undefined;
+  const program = Effect.gen(function* () {
+    const { socket } = yield* brokerSocket(target);
+    return yield* Effect.promise(async () => {
+      try {
+        return await qualify(socket, target.version === "5.0", attempt);
+      } catch (error) {
+        if (error !== interrupted) failure = { error };
+        return false;
+      }
+    });
+  }).pipe(
+    Effect.scoped,
+    Effect.catch(() => Effect.succeed(false)),
+  );
+  const result = await Effect.runPromise(program);
+  if (failure) throw failure.error;
+  return result;
+}
+
+/** Read one bounded packet at a time, retaining only the remainder of this TLS chunk. */
+function packetChannel(socket: TLSSocket) {
+  const input = socket[Symbol.asyncIterator]();
+  let pending = Buffer.alloc(0);
+
+  /** Reject any locally buffered reply that preceded the next request. */
+  function write(bytes: Buffer) {
+    if (pending.length || socket.destroyed) throw interrupted;
+    socket.write(bytes);
+  }
+
+  /** Reject malformed lengths before waiting for a peer-controlled body size. */
+  async function read() {
+    for (;;) {
+      if (
+        pending.length >= 2 &&
+        (pending.readUInt8(1) < 128 || pending.length >= 3)
+      ) {
+        const length = boundedLength(pending, 1);
+        if (!length || length.start + length.size > 1024) throw interrupted;
+        const end = length.start + length.size;
+        if (pending.length >= end) {
+          const header = pending.readUInt8(0);
+          const body = pending.subarray(length.start, end);
+          pending = pending.subarray(end);
+          return { header, body };
+        }
+      }
+      const chunk = await input.next().catch(() => {
+        throw interrupted;
+      });
+      if (chunk.done) throw interrupted;
+      pending = Buffer.concat([pending, chunk.value]);
+    }
+  }
+
+  /** A failed end callback can precede error and close. Only finish proves the local flush. */
+  function disconnect() {
+    if (pending.length || socket.destroyed) return false;
+    return new Promise<boolean>((resolve) => {
+      socket.once("close", () => resolve(false));
+      socket.once("finish", () => resolve(socket.writableFinished));
+      socket.end(packet(0xe0));
+    });
+  }
+  return { write, read, disconnect };
+}
+
+/** Restrict this adapter to the commissioned device channels and metadata limits. */
+function permitted({
+  topic,
+  payload,
+  qos,
+  retain,
+  confirm,
+}: QualificationPublication) {
+  if (
+    !topic.startsWith(canRoverPrefix) ||
+    !payload.length ||
+    payload.length > 960
+  )
+    return false;
+  const suffix = topic.slice(canRoverPrefix.length);
+  if (retain)
+    return qos === 1 && !confirm && (suffix === "meta" || suffix === "status");
+  if (qos === 0) return !confirm && suffix === "tlm/live";
+  return (
+    qos === 1 &&
+    !!confirm &&
+    ["tlm/live", "tlm/hist", "evt", "diag", "alm"].includes(suffix)
+  );
+}
+
+/**
+ * OASIS MQTT §3.1–3.4, §3.8. Require the exact clean grant before even
+ * metadata. Serialize one publisher slot and acknowledge eligible inbound
+ * packets separately. Neither direction extends the other deadline.
+ */
+async function qualify(
+  socket: TLSSocket,
+  v5: boolean,
+  { signal, will, frames }: QualificationAttempt,
+) {
+  const { write, read, disconnect } = packetChannel(socket);
+  const close = () => {
+    socket.destroy();
+  };
+  let timer = setTimeout(close, 30000);
+  let receiptTimer: ReturnType<typeof setTimeout> | undefined;
+  signal.addEventListener("abort", close, { once: true });
+  socket.on("error", close);
+  try {
+    if (signal.aborted) return false;
+    const start = handshake(v5, bootProfile, will);
+    write(start.connect);
+    const connack = await read();
+    if (
+      connack.header !== 0x20 ||
+      !negotiated(connack.body, v5, 1024, 120, true)
+    )
+      return false;
+    write(start.subscribe);
+    const grant = await read();
+    if (
+      grant.header !== 0x90 ||
+      !grant.body.equals(Buffer.from(v5 ? [0, 1, 0, 1] : [0, 1, 1]))
+    )
+      return false;
+    let id = 1;
+    let count = 0;
+    for (const frame of frames) {
+      if (
+        signal.aborted ||
+        socket.destroyed ||
+        ++count > 12 ||
+        !permitted(frame)
+      )
+        return false;
+      const { topic, qos, retain, payload, confirm } = frame;
+      const packetId = qos === 1 ? Buffer.of(0, ++id) : Buffer.alloc(0);
+      write(
+        packet(
+          0x30 | (qos << 1) | Number(retain),
+          field(topic),
+          packetId,
+          v5 ? Buffer.of(0) : Buffer.alloc(0),
+          payload,
+        ),
+      );
+      if (!qos) continue;
+      clearTimeout(timer);
+      timer = setTimeout(close, 30000);
+      let broker = false;
+      let received = !confirm;
+      let quarantined = false;
+      if (confirm) receiptTimer = setTimeout(close, 120000);
+      while (!broker || !received) {
+        const { header, body } = await read();
+        if (header === 0x40) {
+          if (broker || brokerAck(body, v5, id) !== "accepted") return false;
+          broker = true;
+          clearTimeout(timer);
+          continue;
+        }
+        const offset = field(canRoverAck).length;
+        if (
+          !confirm ||
+          received ||
+          (header !== 0x32 && header !== 0x3a) ||
+          !body.subarray(0, offset).equals(field(canRoverAck)) ||
+          body.length < offset + 2 ||
+          body.readUInt16BE(offset) === 0 ||
+          (v5 && body[offset + 2] !== 0)
+        )
+          return false;
+        const outcome = confirm(body.subarray(offset + (v5 ? 3 : 2)));
+        const acknowledged = await new Promise<boolean>((resolve) => {
+          socket.write(
+            packet(0x40, body.subarray(offset, offset + 2)),
+            (error) => resolve(!error),
+          );
+        });
+        if (!acknowledged || !outcome) return false;
+        quarantined = outcome === "quarantined";
+        received = true;
+        clearTimeout(receiptTimer);
+      }
+
+      // Even quarantine must finish the independent publisher PUBACK exchange.
+      if (quarantined) return false;
+    }
+    timer = setTimeout(close, 30000);
+    return (await disconnect()) && !signal.aborted;
+  } finally {
+    clearTimeout(timer);
+    clearTimeout(receiptTimer);
+    signal.removeEventListener("abort", close);
+  }
 }

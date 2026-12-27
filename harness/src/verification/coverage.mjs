@@ -15,6 +15,7 @@ export const groups = [
     tests: [
       "tests/wire/mqtt.test.ts",
       "tests/wire/canrover.test.ts",
+      "tests/wire/canrover-qualification.test.ts",
       "tests/wire/codec8.test.ts",
       "tests/wire/codec8-oracle.test.ts",
       "tests/wire/codec8e.test.ts",
@@ -25,6 +26,7 @@ export const groups = [
     sources: [
       "src/wire/mqtt.ts",
       "src/wire/canrover.ts",
+      "src/wire/canrover-qualification.ts",
       "src/wire/canrover-queue.ts",
       "src/wire/codec8.ts",
       "src/wire/codec8e.ts",
@@ -59,12 +61,14 @@ export const groups = [
     tests: [
       "tests/transport/mqtt.test.ts",
       "tests/transport/canrover.test.ts",
+      "tests/transport/canrover-qualification.test.ts",
       "tests/transport/tcp-acknowledgement.test.ts",
       "tests/transport/tcp-recovery.test.ts",
       "tests/transport/durable-tcp.test.ts",
       "tests/transport/tcp-deadlines.test.ts",
       "tests/session/mqtt.test.ts",
       "tests/session/canrover.test.ts",
+      "tests/session/canrover-qualification.test.ts",
       "tests/session/canrover-queues.test.ts",
       "tests/session/canrover-recovery.test.ts",
       "tests/session/bounds.test.ts",
@@ -81,6 +85,7 @@ export const groups = [
     sources: [
       "src/session/mqtt.ts",
       "src/session/canrover.ts",
+      "src/session/canrover-qualification.ts",
       "src/session/canrover-queues.ts",
       "src/session/canrover-journal.ts",
       "src/session/canrover-window.ts",
@@ -120,6 +125,7 @@ export const groups = [
     tests: [
       "tests/cli/mqtt.test.ts",
       "tests/cli/canrover.test.ts",
+      "tests/cli/canrover-qualification.test.ts",
       "tests/cli/offline-encoding.test.ts",
       "tests/cli/configuration.test.ts",
       "tests/cli/identity-boundary.test.ts",
