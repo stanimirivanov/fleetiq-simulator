@@ -653,3 +653,121 @@ test("quarantine of a replay from a reset T epoch never delays the first new los
   assert.equal(deliver(fresh, next, ack(report)).length, 1);
   assert.equal(fresh.status("t").drop, undefined);
 });
+
+test("a new T backlog cannot postpone a quarantined report past 900 seconds or the next grant", () => {
+  for (const trigger of ["timer", "grant", "reboot"]) {
+    const store = memory();
+    let sender = new CanRoverQueues({ store, sha256, start });
+    let c = grant(sender);
+    deliver(sender, c, ack(hop(sender, c)));
+    sender.advanceTo(5000);
+    sender.failWrite("t");
+    const report = hop(sender, c);
+    assert.equal(deliver(sender, c, ack(report, "quarantined")).length, 1);
+    sender.captureUnencodable("t");
+    sender.capture(Array(128).fill("tlm"));
+    for (let i = 0; i < 128; i++) assert.equal(hop(sender, c).ring, "t");
+    sender.advanceTo(904999);
+    assert.equal(sender.send(), undefined);
+    assert.deepEqual(sender.status("e").unsent, []);
+    if (trigger === "timer") sender.advanceTo(905000);
+    if (trigger === "grant") {
+      sender.disconnect(c);
+      sender.advanceTo(909999);
+      c = grant(sender);
+    }
+    if (trigger === "reboot") {
+      sender = new CanRoverQueues({ store, sha256, start: "reboot" });
+      c = grant(sender);
+      assert.ok(hop(sender, c).payload.includes("device.boot"));
+    }
+    assert.equal(sender.status("t").backlog, true);
+    const retry = hop(sender, c);
+    assert.equal(retry.ring, "e");
+    assert.ok(retry.sq > report.sq);
+    assert.ok(retry.payload.includes("queue.dropped"));
+    assert.equal(deliver(sender, c, ack(retry)).length, 1);
+    assert.equal(sender.status("t").drop, undefined);
+  }
+});
+
+test("E reports cannot claim still-retained events or later positions, even on historical replay", () => {
+  const store = memory();
+  const report = { ring: "e", recs: 1, stuck: 0 };
+  const laterBoot = JSON.stringify({
+    version: "canrover-queues-v2",
+    b: 412,
+    e: {
+      next: 3,
+      rows: [
+        [411, "boot"],
+        [411, { ...report, ring: "t", from: 0, to: 0 }],
+        [412, "boot"],
+      ],
+    },
+    t: { next: 1, rows: [[412, null]], report: 1 },
+  });
+  store.write(laterBoot);
+  assert.throws(
+    () => new CanRoverQueues({ store, sha256, start: "reboot" }),
+    /spool-invalid/,
+  );
+  assert.equal(store.read(), laterBoot);
+  for (const [sq, linked] of [
+    [2, true],
+    [0, false],
+  ] as const) {
+    const body = JSON.stringify({
+      version: "canrover-queues-v2",
+      b: 411,
+      e: {
+        next: 3,
+        rows: [
+          [411, "boot"],
+          [411, { ...report, from: sq, to: sq }],
+          [411, null],
+        ],
+        ...(linked ? { report: 1 } : {}),
+      },
+      t: { next: 0, rows: [] },
+    });
+    store.write(body);
+    assert.throws(
+      () => new CanRoverQueues({ store, sha256, start: "reboot" }),
+      /spool-invalid/,
+    );
+    assert.equal(store.read(), body);
+  }
+});
+
+test("the last u32 loss cannot commit a count that would overflow on reporting or quarantine", () => {
+  for (const active of [false, true]) {
+    const store = memory();
+    const loss = { from: 0, to: 0xfffffffe, recs: 0xffffffff, stuck: 0 };
+    const e = active
+      ? {
+          next: 2,
+          rows: [
+            [411, "boot"],
+            [411, { ring: "t", ...loss }],
+          ],
+        }
+      : { next: 1, rows: [[411, "boot"]] };
+    const t = {
+      next: 0xffffffff,
+      rows: [],
+      ...(active ? { report: 1 } : { drop: loss }),
+    };
+    store.write(
+      JSON.stringify({ version: "canrover-queues-v2", b: 411, e, t }),
+    );
+    const sender = new CanRoverQueues({ store, sha256, start: "reboot" });
+    const before = store.read();
+    assert.throws(() => sender.failWrite("t"), /spool-capacity/);
+    assert.deepEqual(sender.status("t").drop, loss);
+    assert.equal(store.read(), before);
+    const fresh = new CanRoverQueues({ store, sha256, start: "reboot" });
+    assert.deepEqual(fresh.status("t").drop, loss);
+    grant(fresh);
+  }
+});

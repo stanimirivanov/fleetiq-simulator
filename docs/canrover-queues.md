@@ -44,8 +44,9 @@ The [session traces](../tests/session/canrover-queues.test.ts) show the calls.
    Each `send()` models one QoS 1 transmission, serving E then T, until
    it returns `undefined`. Repeat this loop after advancing time or accepting
    a receipt to pick up newly eligible retries. Only `puback` frees a broker slot while connected.
-   Only a matching `receive` entry transfers custody. Both terminal outcomes
-   count, with quarantine reported separately from successful ingestion.
+   Only a matching `receive` entry transfers custody. Ordinary and normal
+   recovery records accept either terminal outcome. Stored recovery requires
+   quarantine. Report quarantine separately from successful ingestion.
 4. Advance elapsed time with `advanceTo(ms)` before delivering events at
    that instant. Deadlines win ties. Expect connection loss at 30 s without
    a grant or PUBACK, or 120 s after the oldest unconfirmed ordinary send of either
@@ -58,13 +59,15 @@ The [session traces](../tests/session/canrover-queues.test.ts) show the calls.
    A reconnect can put the same sequence in both sets. A late matching
    receipt can then cancel its replay. The oldest hole holds the cursor.
    Every 5 s for E and 60 s for T, the sender journals only the contiguous
-   confirmed or explicitly lost prefix. Reboot replays all remaining rows.
+   confirmed or explicitly lost prefix. Reboot replays every remaining
+   record, skipping loss markers.
 
 ## Check the live-copy boundary
 
 Backlog begins above the shared MQTT slot limit (default four) in unsent
-records **per ring**. It ends on the last queued send. A recovery held
-before transmission remains unsent, even when later records can pass it. During T backlog,
+records **per ring**. It ends when the last unsent record is sent,
+confirmed by a late receipt or explicitly lost. A deferred recovery
+remains unsent even when later records can pass it. During T backlog,
 `capture` returns the immediate QoS 0 copies of new telemetry after the
 grant. They never use slots, start timers or change receipt eligibility.
 
@@ -117,7 +120,8 @@ queues one `queue.dropped` event on E when space permits. A zero stuck
 subset is omitted on the wire. An accepted report closes only its frozen
 losses. Further losses remain open. Quarantine releases that event alone
 and schedules a fresh sequence after 900 s or on the next grant, whichever
-comes first. A report lost with E leaves the covered T range open.
+comes first, even during a new backlog. A report lost with E leaves the
+covered T range open.
 An unjournaled report replays after reboot like other E records. Once its
 range has moved to a new report, an old receipt cannot close that range.
 Quarantine of ordinary data never increments either loss count.
@@ -129,6 +133,7 @@ stable CBOR bytes or the exact stored bytes. Overflow is record-granular.
 The model excludes flash framing, sector padding and wear. Ordinary
 `capture` still rejects overflow atomically. The existing journal bounds
 of 125,000 T and 13,000 E positions include gaps. Sequences never wrap.
+An explicit loss that would exceed the u32 report count fails before commit.
 A full E ring can prevent reserving another boot or report.
 
 The first successful boot with this version reads a valid v1 queue spool

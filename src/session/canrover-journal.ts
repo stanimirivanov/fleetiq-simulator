@@ -22,6 +22,7 @@ export type Log = {
   rows: [b: number, kind: QueueKind | null][];
   drop?: DropRange;
   report?: number;
+  reissue?: true;
 };
 
 /** V2 adds loss ranges, gap markers and immutable report and stored recipes. */
@@ -69,7 +70,7 @@ function schema(
     required: ["next", "rows"],
     additionalProperties: false,
     properties: {
-      ...(legacy ? {} : { drop: range, report: u32 }),
+      ...(legacy ? {} : { drop: range, report: u32, reissue: { const: true } }),
       next: { ...u32, maximum: 2 ** 32 },
       rows: {
         type: "array",
@@ -112,24 +113,35 @@ const validLegacy = validator(true);
 function feasible(range: DropRange, next: number) {
   return (
     range.to < next &&
+    range.recs <= 0xffffffff &&
     (range.from === range.to || range.recs >= 2) &&
     range.recs <= range.to - range.from + 1 &&
     range.stuck <= range.recs
   );
 }
 
-/** Only missing positions can contribute to an open range, including its two endpoints. */
-function checkLoss(log: Log, loss: DropRange) {
-  if (!feasible(loss, log.next)) throw new SpoolError("spool-invalid");
+/** Index retained records once so overlapping historical reports take bounded work. */
+function lossValidator(log: Log) {
   const first = firstRetainedSequence(log);
-  let available = loss.to - loss.from + 1;
-  for (let sq = Math.max(first, loss.from); sq <= loss.to; sq++) {
-    if (log.rows[sq - first]?.[1] === null) continue;
-    if (sq === loss.from || sq === loss.to)
-      throw new SpoolError("spool-invalid");
-    available--;
+  const present = new Uint32Array(log.rows.length + 1);
+  let count = 0;
+  for (const [i, row] of log.rows.entries()) {
+    if (row[1] !== null) count++;
+    present[i + 1] = count;
   }
-  if (loss.recs > available) throw new SpoolError("spool-invalid");
+
+  return (loss: DropRange, next = log.next, boot = 0xffffffff) => {
+    if (!feasible(loss, next)) throw new SpoolError("spool-invalid");
+    for (const sq of [loss.from, loss.to]) {
+      const row = log.rows[sq - first];
+      if (row && (row[1] !== null || row[0] > boot))
+        throw new SpoolError("spool-invalid");
+    }
+    const before = present[Math.max(0, loss.from - first)] ?? 0;
+    const through = present[Math.max(0, loss.to - first + 1)] ?? 0;
+    if (loss.recs > loss.to - loss.from + 1 - (through - before))
+      throw new SpoolError("spool-invalid");
+  };
 }
 
 /** Entries form a contiguous suffix. An empty log starts at the next allocation. */
@@ -165,13 +177,16 @@ function restore(body: string | undefined) {
   for (const ring of ["e", "t"] as const) {
     const log = value[ring];
     if (log.rows.length > log.next) throw new SpoolError("spool-invalid");
-    if (log.drop) checkLoss(log, log.drop);
+    if (log.reissue && (!log.drop || log.report !== undefined))
+      throw new SpoolError("spool-invalid");
+    const checkLoss = lossValidator(log);
+    if (log.drop) checkLoss(log.drop);
     if (log.report !== undefined) {
-      const row =
-        value.e.rows[log.report - firstRetainedSequence(value.e)]?.[1];
-      if (!row || typeof row !== "object" || row.ring !== ring)
-        throw new SpoolError("spool-invalid");
-      checkLoss(log, row);
+      const row = reportAt(value.e, log.report);
+      if (row?.ring !== ring) throw new SpoolError("spool-invalid");
+      const boot =
+        value.e.rows[log.report - firstRetainedSequence(value.e)]?.[0];
+      checkLoss(row, log.next, boot);
       if (log.drop) {
         const endpoints = [row.from, row.to];
         if (
@@ -179,19 +194,25 @@ function restore(body: string | undefined) {
           endpoints.includes(log.drop.to)
         )
           throw new SpoolError("spool-invalid");
-        checkLoss(log, combine(log.drop, row));
+        checkLoss(combine(log.drop, row));
       }
     }
     let prior: number | undefined;
-    for (const [b, kind] of log.rows) {
+    for (const [i, [b, kind]] of log.rows.entries()) {
       if (b > value.b || (prior !== undefined && b < prior))
         throw new SpoolError("spool-invalid");
 
-      // A replay can refer to an older T epoch. Validate the counts independently.
-      if (kind && typeof kind === "object" && !feasible(kind, 2 ** 32))
-        throw new SpoolError("spool-invalid");
+      // E reports can only describe earlier E positions. Historical T reports
+      // may outlive their T epoch, so only active ones can be bound to that log.
+      if (kind && typeof kind === "object") {
+        if (kind.ring === "e")
+          checkLoss(kind, firstRetainedSequence(log) + i, b);
+        else if (!feasible(kind, 2 ** 32))
+          throw new SpoolError("spool-invalid");
+      }
 
-      // Only a journaled prefix can leave E starting mid-boot.
+      // Journaling or overwrite can truncate E mid-boot. Later boot transitions
+      // start with a boot event or its loss marker.
       if (ring === "e" && prior !== undefined) {
         const newBoot = b > prior;
         if (kind !== null && newBoot !== (kind === "boot"))
@@ -319,26 +340,31 @@ export function combine(
   };
 }
 
+/** A report sequence refers to E even when describing losses on T. */
+function reportAt(events: Log, sq: number): DropReport | undefined {
+  const recipe = events.rows[sq - firstRetainedSequence(events)]?.[1];
+  return recipe && typeof recipe === "object" ? recipe : undefined;
+}
+
 /** Keep the frozen report visible until acceptance, even as the range grows. */
 export function openRange(log: Log, events: Log) {
   const snapshot =
-    log.report === undefined
-      ? undefined
-      : events.rows[log.report - firstRetainedSequence(events)]?.[1];
-  if (snapshot && typeof snapshot === "object")
-    return combine(log.drop, snapshot);
+    log.report === undefined ? undefined : reportAt(events, log.report);
+  if (snapshot) return combine(log.drop, snapshot);
   return log.drop && { ...log.drop };
 }
 
-/** A quarantined report transfers only itself. Its losses still need a new sequence. */
+/** Return the affected ring only for the current report. Historical replays own no losses. */
 export function releaseReport(
   state: Record<Ring, Log>,
   sq: number,
-  report: DropReport,
   accepted: boolean,
 ) {
+  const report = reportAt(state.e, sq);
+  if (!report) return;
   const log = state[report.ring];
   if (log.report !== sq) return;
   if (!accepted) log.drop = combine(log.drop, report);
   delete log.report;
+  return report.ring;
 }

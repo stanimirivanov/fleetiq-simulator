@@ -81,7 +81,16 @@ export class Window {
     return this.nextSend;
   }
 
-  /** Track budget holds separately so only a real transmission can drain the backlog. */
+  /** Reconnect rewinds all unsent work and timers while keeping receipt eligibility. */
+  rewind(next: number, limit: number) {
+    for (const sent of this.pending.values()) delete sent.sentAtMs;
+    this.held.clear();
+    this.nextSend = this.oldest;
+    this.backlog = false;
+    this.update(next, limit);
+  }
+
+  /** A budget hold remains unsent until transmission or retirement. */
   advance(sq: number, next: number, limit: number, deferredUntil?: number) {
     if (deferredUntil !== undefined) {
       this.stuck.set(sq, deferredUntil);
@@ -113,7 +122,7 @@ export class Window {
     while (this.confirmed.delete(this.oldest)) this.oldest++;
   }
 
-  /** Initially every record retained by the journal needs a queued send. */
+  /** Replay every retained record, skipping permanent sequence gaps. */
   constructor(log: Log, limit: number) {
     this.oldest = firstRetainedSequence(log);
     this.nextSend = this.oldest;

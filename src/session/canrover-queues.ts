@@ -160,10 +160,17 @@ export class CanRoverQueues {
     this.#append([version === 1 ? `stored-${ring}` : `opaque-${ring}`]);
   }
 
+  /** Quarantine may merge an outstanding snapshot with every newer loss into one u32. */
+  #requireLossCapacity(ring: Ring) {
+    if (openRange(this.#state[ring], this.#state.e)?.recs === 0xffffffff)
+      throw new SpoolError("spool-capacity");
+  }
+
   /** Model device flash loss independently of failures in the simulator's own store. */
   failWrite(ring: Ring) {
     this.#check();
     if (ring !== "t" && ring !== "e") throw new SpoolError("spool-invalid");
+    this.#requireLossCapacity(ring);
     const sq = appendGap(this.#state, ring);
     const log = this.#state[ring];
     log.drop = combine(log.drop, { from: sq, to: sq, recs: 1, stuck: 0 });
@@ -179,6 +186,7 @@ export class CanRoverQueues {
     this.#check();
     const window = this.#windows[ring];
     if (!window?.stuck.has(sq)) return false;
+    this.#requireLossCapacity(ring);
     this.#overwrite(ring, sq);
     this.#commit();
     this.#queueReports();
@@ -193,9 +201,10 @@ export class CanRoverQueues {
     if (!row || row[1] === null) return;
     const [b, kind] = row;
     this.#bytes[ring] -= queueRecord(kind, b, sq).length;
+    const outstanding = sq >= window.oldest && !window.confirmed.has(sq);
+    if (outstanding && ring === "e") releaseReport(this.#state, sq, false);
     row[1] = null;
-    if (sq < window.oldest || window.confirmed.has(sq)) return;
-    if (typeof kind === "object") releaseReport(this.#state, sq, kind, false);
+    if (!outstanding) return;
     log.drop = combine(log.drop, {
       from: sq,
       to: sq,
@@ -230,7 +239,7 @@ export class CanRoverQueues {
       if (
         !log.drop ||
         log.report !== undefined ||
-        this.#windows[ring].backlog ||
+        (this.#windows[ring].backlog && !log.reissue) ||
         this.#nowMs < this.#reportAfter[ring]
       )
         continue;
@@ -244,6 +253,7 @@ export class CanRoverQueues {
       }
       log.report = this.#state.e.next;
       delete log.drop;
+      delete log.reissue;
       this.#append([report]);
     }
   }
@@ -321,14 +331,8 @@ export class CanRoverQueues {
     this.#retryAtMs =
       this.#nowMs + Math.round(this.#backoffMs * (1 + 0.2 * jitter));
     this.#backoffMs = Math.min(900000, this.#backoffMs * 2);
-    for (const ring of order) {
-      const window = this.#windows[ring];
-      for (const sent of window.pending.values()) delete sent.sentAtMs;
-      window.held.clear();
-      window.nextSend = window.oldest;
-      window.backlog = false;
-      window.update(this.#state[ring].next, this.#limit);
-    }
+    for (const ring of order)
+      this.#windows[ring].rewind(this.#state[ring].next, this.#limit);
   }
 
   /** Only the exact subscription at QoS 1 opens the sending gate. */
@@ -404,17 +408,11 @@ export class CanRoverQueues {
 
   /** A replay can outlive its ownership of the range. Keep the recipe until E journals it. */
   #settleReport({ sq, outcome }: CanRoverReceipt) {
-    const events = this.#state.e;
-    const report = events.rows[sq - firstRetainedSequence(events)]?.[1];
-    if (
-      !report ||
-      typeof report !== "object" ||
-      this.#state[report.ring].report !== sq
-    )
-      return;
-    releaseReport(this.#state, sq, report, outcome === "accepted");
-    if (outcome === "quarantined")
-      this.#reportAfter[report.ring] = this.#nowMs + 900000;
+    const ring = releaseReport(this.#state, sq, outcome === "accepted");
+    if (ring && outcome === "quarantined") {
+      this.#state[ring].reissue = true;
+      this.#reportAfter[ring] = this.#nowMs + 900000;
+    }
   }
 
   /** Reserve or refresh one device-wide identity, returning the next eligible ms only if full. */
