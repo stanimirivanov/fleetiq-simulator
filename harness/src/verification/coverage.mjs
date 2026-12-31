@@ -13,6 +13,7 @@ export const groups = [
   {
     name: "wire",
     tests: [
+      "tests/wire/fleetiq-tcp.test.ts",
       "tests/wire/mqtt.test.ts",
       "tests/wire/canrover.test.ts",
       "tests/wire/canrover-qualification.test.ts",
@@ -24,6 +25,8 @@ export const groups = [
       "tests/wire/udp.test.ts",
     ],
     sources: [
+      "src/wire/fleetiq-can.ts",
+      "src/wire/fleetiq-tcp.ts",
       "src/wire/mqtt.ts",
       "src/wire/canrover.ts",
       "src/wire/canrover-qualification.ts",
