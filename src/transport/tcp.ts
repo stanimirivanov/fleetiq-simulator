@@ -10,6 +10,7 @@ import { planFaults } from "../scenarios/faults.ts";
 import { CommandFixture } from "../session/command.ts";
 import {
   type DeliveryReceipt,
+  privateTarget,
   SessionError,
   type SessionLimits,
   type SessionOptions,
@@ -200,7 +201,11 @@ function exchange(
  * The Compose target resolves once to an admitted numeric IPv4 address; literal
  * loopback targets bypass DNS. Socket errors never expose endpoints through output.
  */
-function openSocket({ host, port }: SessionOptions) {
+export function openSocket({
+  host,
+  port,
+}: Pick<SessionOptions, "host" | "port">) {
+  if (!privateTarget(host, port)) throw new SessionError("invalid-session");
   return Effect.acquireRelease(
     Effect.sync(() => {
       const address = {

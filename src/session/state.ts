@@ -77,6 +77,14 @@ function bounded(value: number, min: number, max: number) {
   return Number.isInteger(value) && value >= min && value <= max;
 }
 
+/** Only the Compose adapter can resolve the admitted service name. */
+export function privateTarget(host: string, port: number) {
+  return (
+    (host === "127.0.0.1" || host === "::1" || host === "tcp-ingestion") &&
+    bounded(port, 1, 65535)
+  );
+}
+
 /**
  * Validates target, identity and numeric limits, then captures one monotonic run deadline.
  * Throws invalid-session for rejected options; the returned remaining function checks
@@ -94,8 +102,7 @@ export function sessionLimits({
   signal,
 }: SessionOptions) {
   if (
-    (host !== "127.0.0.1" && host !== "::1" && host !== "tcp-ingestion") ||
-    !bounded(port, 1, 65535) ||
+    !privateTarget(host, port) ||
     identity.length !== 15 ||
     /[^0-9]/u.test(identity) ||
     !bounded(ackDeadlineMs, 100, 60_000) ||
