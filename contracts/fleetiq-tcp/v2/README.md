@@ -33,3 +33,30 @@ This profile covers the baseline exchange in §§2–5. It does not negotiate
 optional features, process commands or start a transport. The CRC-16/ARC
 calculation is shared with the existing wire layer. An independent test
 implementation checks the CRC against the published bytes.
+
+## Private session
+
+Run `node --test tests/transport/fleetiq-tcp.test.ts` for the synthetic
+loopback exercise. The [adapter](../../../src/transport/fleetiq-tcp.ts)
+uses the existing TCP target policy and owns a fresh Effect scope per
+connection. Plaintext exercises cannot establish production custody.
+
+Call `runFleetIq(options, packet)` with a packet from the codec, a synthetic
+`deviceId`, admitted `host` and `port`, and a `digest` callback returning the
+32-byte SHA-256 of its Buffer argument. Omit the packet for one idle probe.
+Only one invocation per device ID can run in the process. Supply a monotonic
+millisecond clock with `now()` and `at(deadline, wake)` for deterministic
+tests. The latter schedules asynchronously and returns a cancellation function.
+
+The default is one attempt. Set `maxAttempts` for bounded retries. The
+default exponential wait starts at one second. A custom `retryMs(failures)`
+can include jitter. Both cap at 900 seconds. The one-hour default total
+budget includes reconnects. Carry the returned failure count to a subsequent
+run. The receipt and assembly waits default to 30 seconds each and the idle
+probe interval to 120 seconds.
+
+Inspect `outcomes` in original item order even when the exchange stops early.
+Zero means ACCEPTED, one means QUARANTINED and null remains unresolved.
+Retain the original bytes for unresolved records. The adapter retries only
+those bytes after a new HELLO and accepting WELCOME. It does not own
+persistent recovery, reset state or stuck-record scheduling.

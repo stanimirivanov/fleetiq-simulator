@@ -6,7 +6,9 @@ For repository boundaries, agent instructions and verification commands, see
 The simulator validates a versioned Codec 8 or Codec 8 Extended record offline or sends it to an
 authorized local TCP listener using a private device identity file.
 The [FleetIQ TCP rc.3 wire codec](contracts/fleetiq-tcp/v2/README.md) checks
-raw CAN telemetry and per-record receipts offline.
+raw CAN telemetry and per-record receipts offline. Its
+[synthetic session](src/transport/fleetiq-tcp.ts) exercises one frozen
+EVENT or TELEMETRY packet against a private TCP peer.
 The [provisional MQTT gateway](docs/mqtt.md) publishes synthetic counts to an
 explicitly permitted mutual-TLS test broker and retains unconfirmed events across restart.
 The separate [CANRover boot drill](docs/canrover-boot.md) sends one pinned
